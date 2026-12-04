@@ -46,7 +46,7 @@ jobs:
 
   gate-macos:
     name: gate-macos
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - name: Confirm macOS arm64 runner
