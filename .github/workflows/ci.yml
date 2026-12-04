@@ -27,3 +27,37 @@ jobs:
         run: cargo test --locked --all-features
       - name: Build
         run: cargo build --locked --all-features
+      - name: Install pinned cargo-audit 0.23.0
+        run: |
+          curl -fsSL -o /tmp/cargo-audit.tgz https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-gnu-v0.23.0.tgz
+          echo 'b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59  /tmp/cargo-audit.tgz' | sha256sum -c -
+          tar -xzf /tmp/cargo-audit.tgz -C /tmp
+          install -m 0755 /tmp/cargo-audit-x86_64-unknown-linux-gnu-v0.23.0/cargo-audit /usr/local/bin/cargo-audit
+          cargo-audit audit --version
+      - name: Dependency audit (cargo-audit, fail on vulnerabilities)
+        run: cargo-audit audit --json > /tmp/cargo-audit.json
+      - name: Upload cargo-audit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cargo-audit-report
+          path: /tmp/cargo-audit.json
+          if-no-files-found: error
+
+  gate-macos:
+    name: gate-macos
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Confirm macOS arm64 runner
+        run: uname -m
+      - name: Install pinned Rust toolchain
+        run: rustup show
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Lint
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: Test
+        run: cargo test --locked --all-features
+      - name: Build
+        run: cargo build --locked --all-features
