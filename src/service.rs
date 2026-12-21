@@ -1,0 +1,226 @@
+use crate::{
+    Academic, Error, Identity, Result,
+    model::{Actor, Conversation, Message, NewConversation, visible},
+    store,
+};
+use serde_json::json;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct Service {
+    db: PgPool,
+    identity: Identity,
+    academic: Academic,
+}
+
+impl Service {
+    pub fn new(db: PgPool, identity: Identity, academic: Academic) -> Self {
+        Self {
+            db,
+            identity,
+            academic,
+        }
+    }
+
+    async fn active(&self, a: Actor) -> Result<()> {
+        if a.parent {
+            return Ok(());
+        }
+        if a.user.is_nil()
+            || a.tenant.is_nil()
+            || a.member.is_nil()
+            || !self.identity.active(a).await?
+        {
+            return Err(Error::Forbidden);
+        }
+        Ok(())
+    }
+
+    async fn permission(&self, a: Actor, permission: &str) -> Result<bool> {
+        if a.parent || a.tenant.is_nil() || a.role.is_nil() || a.member.is_nil() {
+            return Ok(false);
+        }
+        self.identity.permission(a, permission).await
+    }
+
+    pub(crate) async fn get(&self, a: Actor, id: Uuid) -> Result<Conversation> {
+        let c = store::get(&self.db, id).await?;
+        if a.parent {
+            return if visible(a, &c, false, false) {
+                Ok(c)
+            } else {
+                Err(Error::NotFound)
+            };
+        }
+        // Avoid dependency calls for rows outside the caller's tenant or kind.
+        if a.tenant != c.tenant_id
+            || !matches!(c.kind.as_str(), "staff" | "report" | "schedule_request")
+        {
+            return Err(Error::NotFound);
+        }
+        self.active(a).await.map_err(|e| {
+            if e == Error::Forbidden {
+                Error::NotFound
+            } else {
+                e
+            }
+        })?;
+        if visible(a, &c, false, false) {
+            return Ok(c);
+        }
+        let allowed = self
+            .permission(
+                a,
+                if c.kind == "report" {
+                    "report:read"
+                } else {
+                    "chat:manage"
+                },
+            )
+            .await?;
+        if !allowed {
+            return Err(Error::NotFound);
+        }
+        Ok(c)
+    }
+
+    pub(crate) async fn list(&self, a: Actor, page: i64, size: i64) -> Result<Vec<Conversation>> {
+        self.active(a).await?;
+        let manage = self.permission(a, "chat:manage").await?;
+        let report = self.permission(a, "report:read").await?;
+        let mut rows = store::list(&self.db, a, page, size, manage, report).await?;
+        rows.retain(|c| visible(a, c, manage, report));
+        Ok(rows)
+    }
+
+    pub(crate) async fn create(
+        &self,
+        a: Actor,
+        kind: String,
+        subject: Option<Uuid>,
+    ) -> Result<(Conversation, bool)> {
+        self.active(a).await?;
+        if kind == "staff" {
+            if a.parent || a.tenant.is_nil() || a.member.is_nil() {
+                return Err(Error::Invalid);
+            }
+            return store::create(
+                &self.db,
+                NewConversation {
+                    tenant: a.tenant,
+                    kind,
+                    subject: a.member,
+                    parent: None,
+                    member: Some(a.user),
+                    context: json!({}),
+                    creator: a.user,
+                },
+            )
+            .await;
+        }
+        let subject = subject.ok_or(Error::Invalid)?;
+        if kind == "report" && a.parent {
+            return Err(Error::NotFound);
+        }
+        let source = self.academic.context(&kind, subject).await?;
+        if source.id != subject || source.tenant_id.is_nil() || source.parent_id.is_nil() {
+            return Err(Error::Unavailable);
+        }
+        if a.parent {
+            if source.parent_id != a.user {
+                return Err(Error::NotFound);
+            }
+        } else if a.tenant != source.tenant_id
+            || !self
+                .permission(
+                    a,
+                    if kind == "report" {
+                        "report:read"
+                    } else {
+                        "chat:manage"
+                    },
+                )
+                .await?
+        {
+            return Err(Error::NotFound);
+        }
+        let tenant_name = self.identity.name(source.tenant_id).await?;
+        let context = json!({"class_name":source.class_name,"student_first_name":source.student_first_name,"report_title":source.title,"tenant_name":tenant_name});
+        let (c, created) = store::create(
+            &self.db,
+            NewConversation {
+                tenant: source.tenant_id,
+                kind,
+                subject,
+                parent: Some(source.parent_id),
+                member: None,
+                context,
+                creator: a.user,
+            },
+        )
+        .await?;
+        if c.parent_user_id != Some(source.parent_id) {
+            return Err(Error::NotFound);
+        }
+        Ok((c, created))
+    }
+
+    pub(crate) async fn send(&self, a: Actor, id: Uuid, body: &str, key: &str) -> Result<Message> {
+        let body = validate_message(body, key)?;
+        let c = self.get(a, id).await?;
+        if c.kind == "notification" {
+            return Err(Error::Forbidden);
+        }
+        store::send(&self.db, id, a, body, key).await
+    }
+
+    pub(crate) async fn messages(
+        &self,
+        a: Actor,
+        id: Uuid,
+        before: Option<Uuid>,
+        limit: i64,
+    ) -> Result<Vec<Message>> {
+        self.get(a, id).await?;
+        store::messages(&self.db, id, before, limit).await
+    }
+
+    pub(crate) async fn read(&self, a: Actor, id: Uuid) -> Result<()> {
+        self.get(a, id).await?;
+        store::read(&self.db, id, a.user).await
+    }
+}
+
+// Unicode White_Space matches Go strings.TrimSpace, including non-ASCII
+// whitespace; the idempotency key itself is deliberately not trimmed.
+fn validate_message<'a>(body: &'a str, key: &str) -> Result<&'a str> {
+    let body = body.trim();
+    if !(1..=2000).contains(&body.chars().count())
+        || key.trim().is_empty()
+        || key.starts_with("private-event:")
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn validates_unicode_and_reserved_keys() {
+        assert_eq!(validate_message(" \u{2003}hai\t", "key"), Ok("hai"));
+        assert!(validate_message(&"é".repeat(2000), "key").is_ok());
+        assert_eq!(
+            validate_message(&"é".repeat(2001), "key"),
+            Err(Error::Invalid)
+        );
+        assert_eq!(validate_message("", "key"), Err(Error::Invalid));
+        assert_eq!(validate_message("hai", "  "), Err(Error::Invalid));
+        assert_eq!(
+            validate_message("hai", "private-event:x"),
+            Err(Error::Invalid)
+        );
+    }
+}

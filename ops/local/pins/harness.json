@@ -1,0 +1,13 @@
+{
+  "version": "kel.harness-manifest/v1",
+  "contracts": [
+    {"id":"harness.go-vs-go","owner":"api-gateway-rust","evidence":"ops/local/harness.py:compare; isolated collector paired SQL/HTTP observations","version":"eb446bfebd97b1d1f37b790df1806c5242c86823"},
+    {"id":"harness.corrupt-golden","owner":"api-gateway-rust","evidence":"ops/local/test_harness.py:test_corrupt_golden","version":"eb446bfebd97b1d1f37b790df1806c5242c86823"},
+    {"id":"harness.missing-coverage","owner":"api-gateway-rust","evidence":"ops/local/test_harness.py:test_missing_coverage","version":"eb446bfebd97b1d1f37b790df1806c5242c86823"},
+    {"id":"AC-1:6bd2a3821a18ccd03c9c01be416f9406660a485be6ed193b72d97610da241598","owner":"api-gateway-rust","evidence":"ops/local/launcher:harness-acceptance; isolated collector SQL/Redis/sink observations","version":"eb446bfebd97b1d1f37b790df1806c5242c86823"},
+    {"id":"AC-2:eb339d53017fdac09bde58e95d64f15af23f7f0a816b5ab031e8ede12b7a6c0b","owner":"api-gateway-rust","evidence":"ops/local/launcher:harness-acceptance; differential comparator offline + sandbox observations","version":"eb446bfebd97b1d1f37b790df1806c5242c86823"},
+    {"id":"AC-3:4b6624314475219350f355d82cc90d0000981ef892d207bc40ab5e6b7a852ede","owner":"api-gateway-rust","evidence":"ops/local/launcher:harness-acceptance; paired expected/actual per contract ID","version":"eb446bfebd97b1d1f37b790df1806c5242c86823"},
+    {"id":"AC-4:fce7129caa228f86451144b69de25739b734ff447f26a92f583e38a009c7aeda","owner":"api-gateway-rust","evidence":"ops/local/launcher:harness-go-vs-go; existing Go behavior unchanged on identical fixtures","version":"eb446bfebd97b1d1f37b790df1806c5242c86823"},
+    {"id":"AC-5:9dcbc7019736a27d82cab8e542b7c688b5662c16d376964e85f5692ea0c4b209","owner":"api-gateway-rust","evidence":"ops/local/launcher:harness-corrupt-golden+harness-missing-coverage; negative controls reject","version":"eb446bfebd97b1d1f37b790df1806c5242c86823"}
+  ]
+}
