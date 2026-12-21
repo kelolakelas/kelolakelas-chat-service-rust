@@ -1,25 +1,42 @@
-use crate::{Error, Result, Service, auth::authenticate};
+use crate::{
+    Error, Result, Service,
+    auth::authenticate,
+    internal::{LifecycleInput, PaymentLinkInput},
+};
 use axum::{
     Json, Router,
-    body::to_bytes,
+    body::{HttpBody, to_bytes},
     extract::{Request, State},
-    http::{Method, StatusCode},
+    http::{Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{any, get},
 };
-use serde::{Deserialize, de::DeserializeOwned};
+use ring::{digest, hmac};
+use serde::{
+    Deserialize, Deserializer,
+    de::{self, DeserializeOwned, MapAccess, Visitor},
+};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 const BASE: &str = "/api/v1/chat/conversations";
+const NOTIFY: &str = "/internal/notifications";
+const PAYMENT: &str = "/internal/schedule-request-payment-links";
+const LIFECYCLE: &str = "/internal/private-request-events";
+const INTERNAL_CREDENTIAL: &str = "x-internal-service-credential";
+
 #[derive(Clone)]
 struct App {
     service: Service,
     secret: Arc<[u8]>,
+    credential: Option<digest::Digest>,
 }
 
-pub fn router(service: Service, secret: String) -> Router {
+pub fn router(service: Service, secret: String, internal_credential: String) -> Router {
+    let credential = (!internal_credential.is_empty())
+        .then(|| digest::digest(&digest::SHA256, internal_credential.as_bytes()));
     Router::new()
         .route(
             "/health",
@@ -28,9 +45,14 @@ pub fn router(service: Service, secret: String) -> Router {
         .route(BASE, any(dispatch))
         .route(&format!("{BASE}/"), any(dispatch))
         .route(&format!("{BASE}/{{*path}}"), any(dispatch))
+        .route(NOTIFY, any(dispatch_internal))
+        .route(PAYMENT, any(dispatch_internal))
+        .route(LIFECYCLE, any(dispatch_internal))
+        .fallback(not_found)
         .with_state(App {
             service,
             secret: Arc::from(secret.into_bytes()),
+            credential,
         })
 }
 
@@ -47,6 +69,7 @@ impl IntoResponse for Error {
     fn into_response(self) -> Response {
         let (code, msg) = match self {
             Self::Invalid => (400, "Invalid request"),
+            Self::PaymentLinkInactive => (409, "Payment link is inactive"),
             Self::Unauthorized => (401, "Invalid or expired token"),
             Self::NotFound => (404, "Conversation not found"),
             Self::Forbidden => (403, "Operation not allowed"),
@@ -78,6 +101,266 @@ async fn decode<T: DeserializeOwned>(req: Request) -> Result<T> {
         .map_err(|_| Error::Invalid)?;
     serde_json::from_slice(&body).map_err(|_| Error::Invalid)
 }
+// Go's internal decoder reads at most 8192 bytes, then treats that boundary
+// as EOF. Keep the same bounded prefix semantics without buffering an
+// arbitrarily large request or changing public REST decoding.
+async fn decode_internal(req: Request) -> Result<InternalFields> {
+    let mut body = req.into_body();
+    let mut bytes = Vec::new();
+    while bytes.len() < 8192 {
+        let frame = std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)).await;
+        let Some(frame) = frame else { break };
+        let frame = frame.map_err(|_| Error::Invalid)?;
+        if let Ok(data) = frame.into_data() {
+            let remaining = 8192 - bytes.len();
+            bytes.extend_from_slice(&data[..remaining.min(data.len())]);
+        }
+    }
+    serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)
+}
+
+// Internal requests have Go struct decoding semantics: absent or null fields
+// retain their defaults (or an earlier duplicate's value), duplicate strings
+// replace prior strings, and unknown fields or non-string values are errors.
+// Keep this separate from the existing public REST decoder.
+struct InternalFields(Vec<(String, Option<String>)>);
+impl<'de> Deserialize<'de> for InternalFields {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct FieldsVisitor;
+        impl<'de> Visitor<'de> for FieldsVisitor {
+            type Value = InternalFields;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object or null")
+            }
+            fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(InternalFields(Vec::new()))
+            }
+            fn visit_map<M: MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> std::result::Result<Self::Value, M::Error> {
+                let mut fields = Vec::new();
+                while let Some(entry) = map.next_entry()? {
+                    fields.push(entry);
+                }
+                Ok(InternalFields(fields))
+            }
+        }
+        deserializer.deserialize_any(FieldsVisitor)
+    }
+}
+
+impl InternalFields {
+    fn allow(&self, names: &[&str]) -> Result<()> {
+        if self
+            .0
+            .iter()
+            .any(|(key, _)| !names.iter().any(|name| key.eq_ignore_ascii_case(name)))
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+
+    fn field<T>(&self, name: &str, mut value: T, parse: impl Fn(&str) -> Result<T>) -> Result<T> {
+        for (key, raw) in &self.0 {
+            if key.eq_ignore_ascii_case(name)
+                && let Some(raw) = raw
+            {
+                // Validate every typed occurrence: a later valid UUID/time must
+                // not erase an earlier decoding error.
+                value = parse(raw)?;
+            }
+        }
+        Ok(value)
+    }
+
+    fn text(&self, name: &str) -> String {
+        self.0
+            .iter()
+            .rev()
+            .find_map(|(key, value)| {
+                if key.eq_ignore_ascii_case(name) {
+                    value.clone()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default()
+    }
+
+    fn uuid(&self, name: &str) -> Result<Uuid> {
+        self.field(name, Uuid::nil(), internal_uuid)
+    }
+
+    fn notification(&self) -> Result<NotifyInput> {
+        self.allow(&["tenant_id", "parent_user_id", "body", "idempotency_key"])?;
+        // Go decodes these IDs as strings and parses only the final value.
+        Ok(NotifyInput {
+            tenant_id: nonzero(internal_uuid(&self.text("tenant_id"))?)?,
+            parent_user_id: nonzero(internal_uuid(&self.text("parent_user_id"))?)?,
+            body: self.text("body"),
+            idempotency_key: self.text("idempotency_key"),
+        })
+    }
+
+    fn payment(&self) -> Result<PaymentLinkInput> {
+        self.allow(&[
+            "request_id",
+            "tenant_id",
+            "parent_user_id",
+            "transaction_id",
+            "checkout_session_url",
+            "invoice_expires_at",
+        ])?;
+        let zero = OffsetDateTime::parse("0001-01-01T00:00:00Z", &Rfc3339)
+            .expect("Go zero time is valid RFC3339");
+        let expires = self.field("invoice_expires_at", zero, |raw| {
+            OffsetDateTime::parse(raw, &Rfc3339).map_err(|_| Error::Invalid)
+        })?;
+        if expires == zero {
+            return Err(Error::Invalid);
+        }
+        Ok(PaymentLinkInput {
+            request_id: nonzero(self.uuid("request_id")?)?,
+            tenant_id: nonzero(self.uuid("tenant_id")?)?,
+            parent_user_id: nonzero(self.uuid("parent_user_id")?)?,
+            transaction_id: nonzero(self.uuid("transaction_id")?)?,
+            checkout_session_url: self.text("checkout_session_url"),
+            invoice_expires_at: expires,
+        })
+    }
+
+    fn lifecycle(&self) -> Result<LifecycleInput> {
+        self.allow(&["event_id", "request_id", "tenant_id", "parent_id"])?;
+        Ok(LifecycleInput {
+            event_id: nonzero(self.uuid("event_id")?)?,
+            request_id: nonzero(self.uuid("request_id")?)?,
+            tenant_id: nonzero(self.uuid("tenant_id")?)?,
+            parent_id: nonzero(self.uuid("parent_id")?)?,
+        })
+    }
+}
+
+struct NotifyInput {
+    tenant_id: Uuid,
+    parent_user_id: Uuid,
+    body: String,
+    idempotency_key: String,
+}
+
+fn nonzero(value: Uuid) -> Result<Uuid> {
+    if value.is_nil() {
+        Err(Error::Invalid)
+    } else {
+        Ok(value)
+    }
+}
+
+fn internal_uuid(raw: &str) -> Result<Uuid> {
+    // google/uuid.Parse also accepts a case-insensitive URN prefix and the
+    // middle 36 bytes of a 38-byte Microsoft-style identifier.
+    let candidate = match raw.len() {
+        38 => raw.get(1..37).ok_or(Error::Invalid)?,
+        45 if raw
+            .get(..9)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("urn:uuid:")) =>
+        {
+            &raw[9..]
+        }
+        _ => raw,
+    };
+    Uuid::parse_str(candidate).map_err(|_| Error::Invalid)
+}
+
+fn credential_ok(expected: Option<digest::Digest>, provided: &[u8]) -> bool {
+    let Some(expected) = expected else {
+        return false;
+    };
+    let provided = digest::digest(&digest::SHA256, provided);
+    // ring's public constant-time verifier is HMAC::verify. Authenticate
+    // equal-length credential hashes with a fixed comparison message rather
+    // than using deprecated ring::constant_time or ordinary byte equality.
+    let key = hmac::Key::new(hmac::HMAC_SHA256, expected.as_ref());
+    let candidate = hmac::Key::new(hmac::HMAC_SHA256, provided.as_ref());
+    let message = b"chat-internal-credential";
+    let tag = hmac::sign(&candidate, message);
+    hmac::verify(&key, message, tag.as_ref()).is_ok()
+}
+
+async fn internal_write(app: &App, req: Request) -> Result<Response> {
+    let route = req.uri().path().to_owned();
+    let provided = req
+        .headers()
+        .get(INTERNAL_CREDENTIAL)
+        .map(|v| v.as_bytes())
+        .unwrap_or_default();
+    if !credential_ok(app.credential, provided) {
+        return Ok(envelope(
+            401,
+            "Invalid internal service credential",
+            Value::Null,
+        ));
+    }
+    let fields = decode_internal(req).await?;
+    let service = &app.service;
+    let (message, created) = match route.as_str() {
+        NOTIFY => {
+            let input = fields.notification()?;
+            service
+                .notify_internal(
+                    input.tenant_id,
+                    input.parent_user_id,
+                    &input.body,
+                    &input.idempotency_key,
+                )
+                .await?
+        }
+        PAYMENT => service.payment_link(fields.payment()?).await?,
+        LIFECYCLE => service.private_lifecycle(fields.lifecycle()?).await?,
+        _ => unreachable!("only internal write routes use this handler"),
+    };
+    Ok(envelope(
+        if created { 201 } else { 200 },
+        "OK",
+        json!(message),
+    ))
+}
+
+async fn dispatch_internal(State(app): State<App>, req: Request) -> Response {
+    if req.method() != Method::POST {
+        return envelope(405, "Method not allowed", Value::Null);
+    }
+    let event = req.uri().path() == LIFECYCLE;
+    let mut response = internal_write(&app, req).await.into_response();
+    if event {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-store"),
+        );
+    }
+    response
+}
+
+async fn not_found(req: Request) -> Response {
+    if req
+        .uri()
+        .path()
+        .strip_suffix('/')
+        .is_some_and(|path| matches!(path, NOTIFY | PAYMENT | LIFECYCLE))
+    {
+        // net/http ServeMux's default 404 for these trailing-slash paths.
+        (
+            StatusCode::NOT_FOUND,
+            [(header::X_CONTENT_TYPE_OPTIONS, "nosniff")],
+            "404 page not found\n",
+        )
+            .into_response()
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Create {
@@ -184,8 +467,7 @@ mod tests {
         }
         assert_eq!(id(&Uuid::nil().to_string()), Err(Error::Invalid));
     }
-    #[tokio::test]
-    async fn scoped_routes_guard_before_database_and_unowned_routes_not_mounted() {
+    fn test_router(credential: &str) -> Router {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://localhost/chat")
             .unwrap();
@@ -195,7 +477,12 @@ mod tests {
             crate::Academic::new("http://localhost:8081", "test", Duration::from_millis(50))
                 .unwrap(),
         );
-        let router = router(service, "test".into());
+        router(service, "test".into(), credential.into())
+    }
+
+    #[tokio::test]
+    async fn scoped_routes_guard_before_database_and_unowned_routes_not_mounted() {
+        let router = test_router("shared-secret");
         for (path, method) in [
             (BASE, "GET"),
             (BASE, "POST"),
@@ -226,8 +513,10 @@ mod tests {
         }
         for path in [
             "/api/v1/chat/ws",
-            "/internal/notifications",
-            "/internal/private-request-events",
+            "/api/v1/chat/ws-tickets",
+            "/internal/notifications/",
+            "/internal/private-request-events/",
+            "/internal/schedule-request-payment-links/",
         ] {
             assert_eq!(
                 router
@@ -239,5 +528,231 @@ mod tests {
                 404
             );
         }
+    }
+
+    async fn assert_internal_response(
+        router: &Router,
+        path: &str,
+        method: &str,
+        credential: Option<&str>,
+        body: String,
+        code: u16,
+        message: &str,
+    ) {
+        let mut request = Request::builder()
+            .uri(path)
+            .method(method)
+            .header("Authorization", "Bearer ignored-user-token");
+        if let Some(credential) = credential {
+            request = request.header("X-INTERNAL-SERVICE-CREDENTIAL", credential);
+        }
+        let response = router
+            .clone()
+            .oneshot(request.body(Body::from(body)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), code, "{method} {path}");
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .map(|v| v.to_str().unwrap()),
+            if method == "POST" && path == LIFECYCLE {
+                Some("no-store")
+            } else {
+                None
+            }
+        );
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&to_bytes(response.into_body(), 8192).await.unwrap())
+                .unwrap(),
+            json!({"status":"error","message":message,"data":null})
+        );
+    }
+
+    #[tokio::test]
+    async fn internal_methods_credentials_and_invalid_json() {
+        let router = test_router("shared-secret");
+        let disabled = test_router("");
+        for path in [NOTIFY, PAYMENT, LIFECYCLE] {
+            for method in ["GET", "PUT", "PATCH", "DELETE", "OPTIONS"] {
+                assert_internal_response(
+                    &router,
+                    path,
+                    method,
+                    None,
+                    "{}".into(),
+                    405,
+                    "Method not allowed",
+                )
+                .await;
+            }
+            for credential in [None, Some(""), Some("wrong"), Some("shared-secret ")] {
+                assert_internal_response(
+                    &router,
+                    path,
+                    "POST",
+                    credential,
+                    "not-json".repeat(2000),
+                    401,
+                    "Invalid internal service credential",
+                )
+                .await;
+            }
+            assert_internal_response(
+                &disabled,
+                path,
+                "POST",
+                Some("shared-secret"),
+                "{}".into(),
+                401,
+                "Invalid internal service credential",
+            )
+            .await;
+            for invalid in [
+                "",
+                "null",
+                "{}",
+                "{",
+                "[]",
+                "{} {}",
+                r#"{"sender_user_id":"forged"}"#,
+                r#"{"tenant_id":false}"#,
+            ] {
+                assert_internal_response(
+                    &router,
+                    path,
+                    "POST",
+                    Some("shared-secret"),
+                    invalid.into(),
+                    400,
+                    "Invalid request",
+                )
+                .await;
+            }
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("{path}/"))
+                        .method("POST")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 404);
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                "text/plain; charset=utf-8"
+            );
+            assert_eq!(
+                &to_bytes(response.into_body(), 8192).await.unwrap()[..],
+                b"404 page not found\n"
+            );
+        }
+    }
+
+    const SOME_ID: &str = "00000000-0000-0000-0000-000000000001";
+    fn payment_body(expiry: Option<&str>) -> String {
+        let mut value = json!({"request_id": SOME_ID,"tenant_id": SOME_ID,"parent_user_id": SOME_ID,"transaction_id": SOME_ID,"checkout_session_url":"https://pay.example.test/x"});
+        if let Some(expiry) = expiry {
+            value["invoice_expires_at"] = json!(expiry);
+        }
+        value.to_string()
+    }
+
+    #[tokio::test]
+    async fn internal_payment_expiry_and_size_boundary() {
+        let router = test_router("shared-secret");
+        for expiry in [None, Some(""), Some("bad"), Some("0001-01-01T00:00:00Z")] {
+            assert_internal_response(
+                &router,
+                PAYMENT,
+                "POST",
+                Some("shared-secret"),
+                payment_body(expiry),
+                400,
+                "Invalid request",
+            )
+            .await;
+        }
+        let mut null_expiry: Value = serde_json::from_str(&payment_body(None)).unwrap();
+        null_expiry["invoice_expires_at"] = Value::Null;
+        assert_internal_response(
+            &router,
+            PAYMENT,
+            "POST",
+            Some("shared-secret"),
+            null_expiry.to_string(),
+            400,
+            "Invalid request",
+        )
+        .await;
+        let mut body = payment_body(Some("2000-01-01T00:00:00Z"));
+        body.push_str(&" ".repeat(8192 - body.len()));
+        assert_internal_response(
+            &router,
+            PAYMENT,
+            "POST",
+            Some("shared-secret"),
+            body.clone(),
+            409,
+            "Payment link is inactive",
+        )
+        .await;
+        body.push(' ');
+        assert_internal_response(
+            &router,
+            PAYMENT,
+            "POST",
+            Some("shared-secret"),
+            body,
+            409,
+            "Payment link is inactive",
+        )
+        .await;
+        let mut truncated = " ".repeat(8191);
+        truncated.push_str(&payment_body(Some("2000-01-01T00:00:00Z")));
+        assert_internal_response(
+            &router,
+            PAYMENT,
+            "POST",
+            Some("shared-secret"),
+            truncated,
+            400,
+            "Invalid request",
+        )
+        .await;
+    }
+
+    #[test]
+    fn internal_typed_fields_follow_go_duplicate_and_null_rules() {
+        let raw = format!(
+            r#"{{"tenant_id":"invalid-but-overridden","TENANT_ID":"{SOME_ID}","tenant_id":null,"parent_user_id":"{SOME_ID}","body":"first","body":"last","body":null,"idempotency_key":"wrong","idempotency_key":"right"}}"#
+        );
+        let fields: InternalFields = serde_json::from_str(&raw).unwrap();
+        let input = fields.notification().unwrap();
+        assert_eq!(input.tenant_id, Uuid::parse_str(SOME_ID).unwrap());
+        assert_eq!(input.parent_user_id, input.tenant_id);
+        assert_eq!(input.body, "last");
+        assert_eq!(input.idempotency_key, "right");
+        assert!(serde_json::from_str::<InternalFields>(r#"{"body":123,"body":"later"}"#).is_err());
+        let fields: InternalFields = serde_json::from_str(&format!(r#"{{"event_id":"bad","event_id":"{SOME_ID}","request_id":"{SOME_ID}","tenant_id":"{SOME_ID}","parent_id":"{SOME_ID}"}}"#)).unwrap();
+        assert!(matches!(fields.lifecycle(), Err(Error::Invalid)));
+        let raw = payment_body(Some("2000-01-01T00:00:00Z"));
+        let fields: InternalFields = serde_json::from_str(&format!(
+            r#"{},"invoice_expires_at":null}}"#,
+            raw.trim_end_matches('}')
+        ))
+        .unwrap();
+        let input = fields.payment().unwrap();
+        assert_eq!(
+            input.invoice_expires_at,
+            OffsetDateTime::parse("2000-01-01T00:00:00Z", &Rfc3339).unwrap()
+        );
+        // Public decoding intentionally retains serde's duplicate-field rejection.
+        assert!(serde_json::from_str::<Send>(r#"{"body":"first","body":"second"}"#).is_err());
     }
 }

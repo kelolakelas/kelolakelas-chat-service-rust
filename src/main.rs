@@ -51,6 +51,10 @@ async fn run() -> Result<(), &'static str> {
     if jwt.is_empty() {
         return Err("JWT_SECRET is required");
     }
+    let internal_credential = value("INTERNAL_SERVICE_CREDENTIAL", "").trim().to_owned();
+    if internal_credential.is_empty() {
+        return Err("INTERNAL_SERVICE_CREDENTIAL is required");
+    }
     let db = PgPoolOptions::new()
         .max_connections(16)
         .acquire_timeout(Duration::from_secs(5))
@@ -70,7 +74,7 @@ async fn run() -> Result<(), &'static str> {
     .map_err(|_| "invalid Identity configuration")?;
     let academic = Academic::new(
         value("ACADEMIC_SERVICE_URL", "").trim(),
-        value("INTERNAL_SERVICE_CREDENTIAL", "").trim(),
+        &internal_credential,
         Duration::from_millis(timeout("ACADEMIC_TIMEOUT_MS", 1000)),
     )
     .map_err(|_| "invalid Academic configuration")?;
@@ -83,11 +87,18 @@ async fn run() -> Result<(), &'static str> {
         .await
         .map_err(|_| "listen failed")?;
     let (stop, done) = oneshot::channel();
-    let server = axum::serve(listener, router(Service::new(db, identity, academic), jwt))
-        .with_graceful_shutdown(async {
-            let _ = done.await;
-        })
-        .into_future();
+    let server = axum::serve(
+        listener,
+        router(
+            Service::new(db, identity, academic),
+            jwt,
+            internal_credential,
+        ),
+    )
+    .with_graceful_shutdown(async {
+        let _ = done.await;
+    })
+    .into_future();
     tokio::pin!(server);
     tokio::select! {
         result=&mut server=>return result.map_err(|_|"HTTP server stopped"),

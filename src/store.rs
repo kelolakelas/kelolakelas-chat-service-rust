@@ -61,6 +61,117 @@ pub(crate) async fn create(db: &PgPool, input: NewConversation) -> Result<(Conve
     Ok((row, false))
 }
 
+// The conflict update locks an existing room without changing its frozen
+// participants or context, and serializes concurrent first sends. Dropping
+// the transaction on any validation or peer error rolls back a new room too.
+async fn lock_room(tx: &mut sqlx::PgConnection, input: &NewConversation) -> Result<Conversation> {
+    let c: Conversation = sqlx::query_as("INSERT INTO conversations(id,tenant_id,kind,subject_id,parent_user_id,member_user_id,context,created_by_user_id) VALUES($1,$2,$3,$4,$5,NULL,$6,$7) ON CONFLICT(tenant_id,kind,subject_id) DO UPDATE SET parent_user_id=conversations.parent_user_id RETURNING id,tenant_id,kind,subject_id,parent_user_id,member_user_id,context,created_by_user_id,created_at,last_message_at")
+        .bind(Uuid::new_v4()).bind(input.tenant).bind(&input.kind).bind(input.subject).bind(input.parent).bind(&input.context).bind(input.creator)
+        .fetch_one(&mut *tx).await?;
+    if c.tenant_id != input.tenant
+        || c.kind != input.kind
+        || c.subject_id != input.subject
+        || c.parent_user_id != input.parent
+        || c.member_user_id.is_some()
+    {
+        return Err(if input.kind == "notification" {
+            Error::Invalid
+        } else {
+            Error::NotFound
+        });
+    }
+    Ok(c)
+}
+
+async fn check_deadline(tx: &mut sqlx::PgConnection, deadline: OffsetDateTime) -> Result<()> {
+    // now() is frozen at transaction start and therefore unsafe after a lock wait.
+    let active: bool = sqlx::query_scalar("SELECT $1::timestamptz > clock_timestamp()")
+        .bind(deadline)
+        .fetch_one(tx)
+        .await?;
+    if !active {
+        return Err(Error::PaymentLinkInactive);
+    }
+    Ok(())
+}
+
+async fn advance_last_message(tx: &mut sqlx::PgConnection, message: &Message) -> Result<()> {
+    sqlx::query("UPDATE conversations SET last_message_at=GREATEST(COALESCE(last_message_at,$2),$2) WHERE id=$1")
+        .bind(message.conversation_id).bind(message.created_at).execute(tx).await?;
+    Ok(())
+}
+
+pub(crate) async fn system_message(
+    db: &PgPool,
+    input: NewConversation,
+    body: &str,
+    key: &str,
+    deadline: Option<OffsetDateTime>,
+) -> Result<(Message, bool)> {
+    let mut tx = db.begin().await?;
+    let room = lock_room(&mut tx, &input).await?;
+    if let Some(deadline) = deadline {
+        check_deadline(&mut tx, deadline).await?;
+    }
+    let inserted: Option<Message> = sqlx::query_as("INSERT INTO messages(id,conversation_id,sender_user_id,sender_kind,body,client_message_id) SELECT $1,$2,NULL,'system',$3,$4 WHERE $5::timestamptz IS NULL OR $5::timestamptz>clock_timestamp() ON CONFLICT DO NOTHING RETURNING id,conversation_id,sender_user_id,sender_kind,body,client_message_id,created_at")
+        .bind(Uuid::new_v4()).bind(room.id).bind(body).bind(key).bind(deadline).fetch_optional(&mut *tx).await?;
+    let created = inserted.is_some();
+    let message = match inserted {
+        Some(message) => {
+            advance_last_message(&mut tx, &message).await?;
+            message
+        }
+        None => {
+            // An empty RETURNING can be either expiry or a duplicate key.
+            if let Some(deadline) = deadline {
+                check_deadline(&mut tx, deadline).await?;
+            }
+            sqlx::query_as("SELECT id,conversation_id,sender_user_id,sender_kind,body,client_message_id,created_at FROM messages WHERE conversation_id=$1 AND sender_kind='system' AND client_message_id=$2")
+                .bind(room.id).bind(key).fetch_one(&mut *tx).await?
+        }
+    };
+    tx.commit().await?;
+    Ok((message, created))
+}
+
+pub(crate) async fn lifecycle_message<F>(
+    db: &PgPool,
+    input: NewConversation,
+    proof: &crate::internal::LifecycleProof,
+    refresh: F,
+) -> Result<(Message, bool)>
+where
+    F: std::future::Future<Output = Result<crate::internal::LifecycleProof>>,
+{
+    let mut tx = db.begin().await?;
+    let room = lock_room(&mut tx, &input).await?;
+    let existing: Option<Message> = sqlx::query_as("SELECT id,conversation_id,sender_user_id,sender_kind,body,client_message_id,created_at FROM messages WHERE source_event_id=$1")
+        .bind(proof.id).fetch_optional(&mut *tx).await?;
+    if let Some(message) = existing {
+        if message.conversation_id != room.id
+            || message.sender_user_id != Some(proof.actor_user_id)
+            || message.sender_kind != proof.actor_kind
+        {
+            return Err(Error::NotFound);
+        }
+        tx.commit().await?;
+        return Ok((message, false));
+    }
+    // Resolve the projection again under the room lock: settlement or expiry
+    // can change the body while the transaction waits. The service verifies
+    // immutable event identity on this second read.
+    let fresh = refresh.await?;
+    if let Some(deadline) = fresh.invoice_expires_at {
+        check_deadline(&mut tx, deadline).await?;
+    }
+    let message: Message = sqlx::query_as("INSERT INTO messages(id,conversation_id,sender_user_id,sender_kind,body,client_message_id,source_event_id) SELECT $1,$2,$3,$4,$5,$6,$7 WHERE $8::timestamptz IS NULL OR $8::timestamptz>clock_timestamp() ON CONFLICT DO NOTHING RETURNING id,conversation_id,sender_user_id,sender_kind,body,client_message_id,created_at")
+        .bind(Uuid::new_v4()).bind(room.id).bind(proof.actor_user_id).bind(&proof.actor_kind).bind(&fresh.body).bind(format!("private-event:{}", proof.id)).bind(proof.id).bind(fresh.invoice_expires_at)
+        .fetch_optional(&mut *tx).await?.ok_or(Error::PaymentLinkInactive)?;
+    advance_last_message(&mut tx, &message).await?;
+    tx.commit().await?;
+    Ok((message, true))
+}
+
 pub(crate) async fn list(
     db: &PgPool,
     a: Actor,

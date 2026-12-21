@@ -1,7 +1,18 @@
 #!/bin/sh
 set -eu
-if [ "$#" -ne 5 ] || [ "$1" != '--abi' ] || [ "$2" != 'kelolakelas.local-fixture/v1' ] || [ "$3" != 'leaf-inputs' ] || [ "$4" != '--issue' ] || [ "$5" != '246' ]; then
+if [ "$#" -ne 5 ] || [ "$1" != '--abi' ] || [ "$2" != 'kelolakelas.local-fixture/v1' ] || [ "$3" != 'leaf-inputs' ] || [ "$4" != '--issue' ]; then
     printf '%s\n' 'unsupported launcher arguments' >&2
     exit 2
 fi
-printf '%s\n' '{"version":"kel.leaf-inputs/v1","issue":"KEL-246","binary":"chat-server","contracts":["gateway.http.get.bc60aff0edd71c38","gateway.http.post.bc60aff0edd71c38","gateway.http.get.0cb42da8eb0ffe03","gateway.http.get.cb3ac598036759d0","gateway.http.post.cb3ac598036759d0","gateway.http.post.94e2c3c299280e16"]}'
+case "$5" in
+    246)
+        printf '%s\n' '{"version":"kel.leaf-inputs/v1","issue":"KEL-246","binary":"chat-server","contracts":["gateway.http.get.bc60aff0edd71c38","gateway.http.post.bc60aff0edd71c38","gateway.http.get.0cb42da8eb0ffe03","gateway.http.get.cb3ac598036759d0","gateway.http.post.cb3ac598036759d0","gateway.http.post.94e2c3c299280e16"]}'
+        ;;
+    253)
+        printf '%s\n' '{"version":"kel.leaf-inputs/v1","issue":"KEL-253","binary":"chat-server","contracts":["chat.internal.notifications","chat.internal.schedule-request-payment-links","chat.internal.private-request-events"]}'
+        ;;
+    *)
+        printf '%s\n' 'unsupported launcher arguments' >&2
+        exit 2
+        ;;
+esac
