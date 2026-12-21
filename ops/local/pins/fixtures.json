@@ -1,0 +1,1 @@
+{"version":"kel.bootstrap-fixture/v1","namespace":"kel244","mode":"all-go","seed":"oracle-migrated-empty-business-state","databases":{"identity":"fixture_identity","academic":"fixture_academic","billing":"fixture_billing","chat":"fixture_chat"},"redis":{"database":0,"ownership":"dedicated-ephemeral-instance"},"providers":"trusted-loopback-sink-only"}
