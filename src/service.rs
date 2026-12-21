@@ -186,6 +186,107 @@ impl Service {
         store::messages(&self.db, id, before, limit).await
     }
 
+    pub(crate) async fn notify_internal(
+        &self,
+        tenant: Uuid,
+        parent: Uuid,
+        body: &str,
+        key: &str,
+    ) -> Result<(Message, bool)> {
+        let body = body.trim();
+        if tenant.is_nil()
+            || parent.is_nil()
+            || !(1..=2000).contains(&body.chars().count())
+            || key.trim().is_empty()
+        {
+            return Err(Error::Invalid);
+        }
+        store::system_message(
+            &self.db,
+            NewConversation {
+                tenant,
+                kind: "notification".into(),
+                subject: parent,
+                parent: Some(parent),
+                member: None,
+                context: json!({}),
+                creator: parent,
+            },
+            body,
+            key,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn payment_link(
+        &self,
+        input: crate::internal::PaymentLinkInput,
+    ) -> Result<(Message, bool)> {
+        input.validate(time::OffsetDateTime::now_utc())?;
+        let source = self
+            .academic
+            .context("schedule_request", input.request_id)
+            .await?;
+        if source.id != input.request_id
+            || source.tenant_id != input.tenant_id
+            || source.parent_id != input.parent_user_id
+        {
+            return Err(Error::NotFound);
+        }
+        let name = self.identity.name(input.tenant_id).await?;
+        let room = NewConversation {
+            tenant: input.tenant_id,
+            kind: "schedule_request".into(),
+            subject: input.request_id,
+            parent: Some(input.parent_user_id),
+            member: None,
+            creator: input.parent_user_id,
+            context: json!({"class_name":source.class_name,"student_first_name":source.student_first_name,"report_title":source.title,"tenant_name":name}),
+        };
+        // Billing eligibility belongs to the caller; the Chat write checks the
+        // request's scope and the supplied deadline at its own SQL boundary.
+        store::system_message(
+            &self.db,
+            room,
+            &format!(
+                "Link pembayaran kelas privat: {}",
+                input.checkout_session_url
+            ),
+            &format!(
+                "private-payment:{}:{}",
+                input.request_id, input.transaction_id
+            ),
+            Some(input.invoice_expires_at),
+        )
+        .await
+    }
+
+    pub(crate) async fn private_lifecycle(
+        &self,
+        input: crate::internal::LifecycleInput,
+    ) -> Result<(Message, bool)> {
+        input.validate()?;
+        let proof = self.academic.lifecycle(input.event_id).await?;
+        proof.validate(&input)?;
+        let name = self.identity.name(input.tenant_id).await?;
+        let room = NewConversation {
+            tenant: input.tenant_id,
+            kind: "schedule_request".into(),
+            subject: input.request_id,
+            parent: Some(input.parent_id),
+            member: None,
+            creator: input.parent_id,
+            context: json!({"class_name":proof.class_name,"student_first_name":proof.student_first_name,"tenant_name":name}),
+        };
+        store::lifecycle_message(&self.db, room, &proof, async {
+            let fresh = self.academic.lifecycle(input.event_id).await?;
+            fresh.validate_refresh(&input, &proof)?;
+            Ok(fresh)
+        })
+        .await
+    }
+
     pub(crate) async fn read(&self, a: Actor, id: Uuid) -> Result<()> {
         self.get(a, id).await?;
         store::read(&self.db, id, a.user).await

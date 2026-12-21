@@ -218,11 +218,100 @@ impl Academic {
         let envelope: Envelope = serde_json::from_slice(&body).map_err(|_| Error::Unavailable)?;
         Ok(envelope.data)
     }
+
+    pub(crate) async fn lifecycle(&self, event: Uuid) -> Result<crate::internal::LifecycleProof> {
+        // Event ID, not request ID, addresses the committed projection.
+        // Never follow redirects with the internal credential.
+        let mut resp = self
+            .client
+            .get(format!(
+                "{}/internal/private-request-chat/events/{event}",
+                self.url
+            ))
+            .header("X-Internal-Service-Credential", &self.credential)
+            .send()
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        match resp.status().as_u16() {
+            404 => return Err(Error::NotFound),
+            200 => {}
+            _ => return Err(Error::Unavailable),
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|_| Error::Unavailable)? {
+            if body.len() + chunk.len() > 65536 {
+                return Err(Error::Unavailable);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        #[derive(Deserialize)]
+        struct Envelope {
+            status: String,
+            data: crate::internal::LifecycleProof,
+        }
+        let envelope: Envelope = serde_json::from_slice(&body).map_err(|_| Error::Unavailable)?;
+        if envelope.status != "success" {
+            return Err(Error::Unavailable);
+        }
+        Ok(envelope.data)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn lifecycle_reads_event_id_with_internal_credential_and_no_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let event = Uuid::new_v4();
+        let request = Uuid::new_v4();
+        let tenant = Uuid::new_v4();
+        let parent = Uuid::new_v4();
+        let response = serde_json::json!({"status":"success","data":{
+            "id":event,"request_id":request,"tenant_id":tenant,"parent_id":parent,
+            "version":0,"kind":"created","actor_user_id":parent,"actor_kind":"parent",
+            "class_name":"Class","student_first_name":"Ana","body":"message"
+        }})
+        .to_string();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut wire = Vec::new();
+            let mut buf = [0; 1024];
+            while !wire.ends_with(b"\r\n\r\n") {
+                let n = socket.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                wire.extend_from_slice(&buf[..n]);
+                assert!(wire.len() < 8192);
+            }
+            let wire = String::from_utf8(wire).unwrap();
+            assert_eq!(
+                wire.lines().next().unwrap(),
+                format!("GET /internal/private-request-chat/events/{event} HTTP/1.1")
+            );
+            assert!(wire.lines().any(|line| {
+                line.eq_ignore_ascii_case("x-internal-service-credential: fixture-secret")
+            }));
+            assert!(!wire.to_ascii_lowercase().contains("authorization:"));
+            assert!(!wire.to_ascii_lowercase().contains("transfer-encoding:"));
+            assert!(!wire.to_ascii_lowercase().contains("content-length:"));
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len()).as_bytes()).await.unwrap();
+        });
+        let client = Academic::new(
+            &format!("http://{addr}"),
+            "fixture-secret",
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let proof = client.lifecycle(event).await.unwrap();
+        assert_eq!(proof.id, event);
+        assert_eq!(proof.request_id, request);
+        assert_eq!(proof.actor_user_id, parent);
+        assert!(proof.invoice_expires_at.is_none());
+        server.await.unwrap();
+    }
+
     #[test]
     fn malformed_permission_is_unavailable_not_denial() {
         assert_eq!(

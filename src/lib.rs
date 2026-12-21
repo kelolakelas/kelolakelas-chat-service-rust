@@ -2,6 +2,7 @@
 
 mod auth;
 mod http;
+mod internal;
 mod model;
 mod peers;
 mod service;
@@ -14,6 +15,7 @@ pub use service::Service;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Invalid,
+    PaymentLinkInactive,
     Unauthorized,
     NotFound,
     Forbidden,
