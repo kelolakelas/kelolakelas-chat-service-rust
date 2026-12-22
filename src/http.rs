@@ -2,6 +2,8 @@ use crate::{
     Error, Result, Service,
     auth::authenticate,
     internal::{LifecycleInput, PaymentLinkInput},
+    ticket::Tickets,
+    ws,
 };
 use axum::{
     Json, Router,
@@ -22,6 +24,8 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 const BASE: &str = "/api/v1/chat/conversations";
+const WS: &str = "/api/v1/chat/ws";
+const WS_TICKETS: &str = "/api/v1/chat/ws-tickets";
 const NOTIFY: &str = "/internal/notifications";
 const PAYMENT: &str = "/internal/schedule-request-payment-links";
 const LIFECYCLE: &str = "/internal/private-request-events";
@@ -32,6 +36,7 @@ struct App {
     service: Service,
     secret: Arc<[u8]>,
     credential: Option<digest::Digest>,
+    tickets: Arc<Tickets>,
 }
 
 pub fn router(service: Service, secret: String, internal_credential: String) -> Router {
@@ -45,6 +50,8 @@ pub fn router(service: Service, secret: String, internal_credential: String) -> 
         .route(BASE, any(dispatch))
         .route(&format!("{BASE}/"), any(dispatch))
         .route(&format!("{BASE}/{{*path}}"), any(dispatch))
+        .route(WS_TICKETS, any(issue_ticket))
+        .route(WS, any(open_socket))
         .route(NOTIFY, any(dispatch_internal))
         .route(PAYMENT, any(dispatch_internal))
         .route(LIFECYCLE, any(dispatch_internal))
@@ -53,6 +60,7 @@ pub fn router(service: Service, secret: String, internal_credential: String) -> 
             service,
             secret: Arc::from(secret.into_bytes()),
             credential,
+            tickets: Arc::default(),
         })
 }
 
@@ -347,7 +355,7 @@ async fn not_found(req: Request) -> Response {
         .uri()
         .path()
         .strip_suffix('/')
-        .is_some_and(|path| matches!(path, NOTIFY | PAYMENT | LIFECYCLE))
+        .is_some_and(|path| matches!(path, WS | WS_TICKETS | NOTIFY | PAYMENT | LIFECYCLE))
     {
         // net/http ServeMux's default 404 for these trailing-slash paths.
         (
@@ -374,8 +382,41 @@ struct Send {
     client_message_id: Option<String>,
 }
 
+async fn issue_ticket(State(app): State<App>, req: Request) -> Result<Response> {
+    if req.method() != Method::POST {
+        return Ok(envelope(405, "Method not allowed", Value::Null));
+    }
+    let (actor, exp) = authenticate(req.headers(), &app.secret)?;
+    let (ticket, expires_at) = app
+        .tickets
+        .issue(actor, exp, OffsetDateTime::now_utc())
+        .ok_or(Error::Internal)?;
+    let expires_at = expires_at.format(&Rfc3339).map_err(|_| Error::Internal)?;
+    Ok(envelope(
+        200,
+        "OK",
+        json!({"ticket":ticket,"expires_at":expires_at}),
+    ))
+}
+
+// The ticket is the only credential here. It is spent before the handshake is
+// checked, so a failed upgrade cannot be retried with it.
+async fn open_socket(State(app): State<App>, req: Request) -> Response {
+    if req.method() != Method::GET {
+        return envelope(405, "Method not allowed", Value::Null);
+    }
+    let ticket = url::form_urlencoded::parse(req.uri().query().unwrap_or_default().as_bytes())
+        .find(|(key, _)| key == "ticket")
+        .map(|(_, value)| value)
+        .unwrap_or_default();
+    match app.tickets.consume(&ticket, OffsetDateTime::now_utc()) {
+        Some((actor, exp)) => ws::upgrade(app.service, actor, exp, req),
+        None => envelope(401, "Invalid or expired ticket", Value::Null),
+    }
+}
+
 async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
-    let a = authenticate(req.headers(), &app.secret)?;
+    let (a, _) = authenticate(req.headers(), &app.secret)?;
     let method = req.method().clone();
     let path = req
         .uri()
@@ -481,7 +522,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scoped_routes_guard_before_database_and_unowned_routes_not_mounted() {
+    async fn scoped_routes_guard_before_database() {
         let router = test_router("shared-secret");
         for (path, method) in [
             (BASE, "GET"),
@@ -490,6 +531,7 @@ mod tests {
             ("/api/v1/chat/conversations/bad/messages", "POST"),
             ("/api/v1/chat/conversations/bad/messages", "GET"),
             ("/api/v1/chat/conversations/bad/read", "POST"),
+            (WS_TICKETS, "POST"),
         ] {
             let response = router
                 .clone()
@@ -512,8 +554,8 @@ mod tests {
             );
         }
         for path in [
-            "/api/v1/chat/ws",
-            "/api/v1/chat/ws-tickets",
+            "/api/v1/chat/ws/",
+            "/api/v1/chat/ws-tickets/",
             "/internal/notifications/",
             "/internal/private-request-events/",
             "/internal/schedule-request-payment-links/",
@@ -528,6 +570,98 @@ mod tests {
                 404
             );
         }
+    }
+
+    fn parent_token(exp: i64) -> String {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        let claims = json!({"user_id": Uuid::new_v4(), "is_parent": true, "exp": exp});
+        let raw = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256"}"#),
+            URL_SAFE_NO_PAD.encode(claims.to_string())
+        );
+        let tag = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, b"test"), raw.as_bytes());
+        format!("{raw}.{}", URL_SAFE_NO_PAD.encode(tag))
+    }
+
+    async fn call(router: &Router, method: &str, uri: &str, token: &str) -> (u16, Value) {
+        let request = Request::builder()
+            .uri(uri)
+            .method(method)
+            .header("Authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        let status = response.status().as_u16();
+        let body = to_bytes(response.into_body(), 8192).await.unwrap();
+        (status, serde_json::from_slice(&body).unwrap_or_default())
+    }
+
+    async fn mint(router: &Router, exp: i64) -> String {
+        let (status, body) = call(router, "POST", WS_TICKETS, &parent_token(exp)).await;
+        assert_eq!((status, &body["message"]), (200, &json!("OK")));
+        let expires = body["data"]["expires_at"].as_str().unwrap();
+        let left = OffsetDateTime::parse(expires, &Rfc3339).unwrap() - OffsetDateTime::now_utc();
+        assert!((55..=60).contains(&left.whole_seconds()));
+        body["data"]["ticket"].as_str().unwrap().to_owned()
+    }
+
+    #[tokio::test]
+    async fn socket_routes_check_method_and_ticket_before_upgrading() {
+        let router = test_router("shared-secret");
+        let refused = |message: &str| json!({"status":"error","message":message,"data":null});
+        for (method, path) in [("GET", WS_TICKETS), ("POST", WS), ("HEAD", WS)] {
+            let (status, body) = call(&router, method, path, "").await;
+            assert_eq!(status, 405);
+            if method != "HEAD" {
+                assert_eq!(body, refused("Method not allowed"));
+            }
+        }
+        for query in ["", "?ticket=", "?ticket=unknown", "?other=1"] {
+            assert_eq!(
+                call(&router, "GET", &format!("{WS}{query}"), "").await,
+                (401, refused("Invalid or expired ticket"))
+            );
+        }
+        // A plain GET is refused by the handshake and still spends the ticket.
+        let uri = format!("{WS}?ticket={}", mint(&router, 4_000_000_000).await);
+        assert_eq!(call(&router, "GET", &uri, "").await.0, 400);
+        assert_eq!(call(&router, "GET", &uri, "").await.0, 401);
+    }
+
+    #[tokio::test]
+    async fn a_real_socket_upgrades_once_and_ends_with_its_token() {
+        use crate::ws::tests::server;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let router = test_router("shared-secret");
+        let exp = OffsetDateTime::now_utc().unix_timestamp() + 2;
+        let ticket = mint(&router, exp).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let request = format!(
+            "GET {WS}?ticket={ticket} HTTP/1.1\r\nHost: chat\r\nOrigin: https://other.example.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        let mut heads = Vec::new();
+        let mut sockets = Vec::new();
+        for _ in 0..2 {
+            let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+            socket.write_all(request.as_bytes()).await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(socket.read_u8().await.unwrap());
+            }
+            heads.push(String::from_utf8(head).unwrap());
+            sockets.push(socket);
+        }
+        assert!(heads[0].starts_with("HTTP/1.1 101 "));
+        assert!(heads[0].contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+        assert!(heads[1].starts_with("HTTP/1.1 401 "));
+        let mut close = 1000_u16.to_be_bytes().to_vec();
+        close.extend(b"lifetime");
+        assert_eq!(server(&mut sockets[0]).await, Some((8, close)));
+        assert!(OffsetDateTime::now_utc().unix_timestamp() >= exp);
+        assert_eq!(server(&mut sockets[0]).await, None);
     }
 
     async fn assert_internal_response(
