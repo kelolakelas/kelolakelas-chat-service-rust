@@ -10,6 +10,7 @@ use tokio::{
 
 /// How long a peer may take to accept its close frame during shutdown.
 const SOCKET_CLOSE_WAIT: Duration = Duration::from_secs(5);
+const DB_CONNECTIONS: u32 = 16;
 
 fn value(key: &str, default: &str) -> String {
     env::var(key)
@@ -47,6 +48,15 @@ fn database() -> Result<PgConnectOptions, &'static str> {
     };
     Ok(options.options([("timezone", "UTC")]))
 }
+/// Every connection is opened before the listener and kept open. A WebSocket
+/// rechecks access in the database before each frame, so a recheck that has to
+/// open a connection can outlast the 16-event buffer and evict a healthy reader.
+fn pool_options() -> PgPoolOptions {
+    PgPoolOptions::new()
+        .max_connections(DB_CONNECTIONS)
+        .min_connections(DB_CONNECTIONS)
+        .acquire_timeout(Duration::from_secs(5))
+}
 async fn run() -> Result<(), &'static str> {
     if env::args_os().len() != 1 {
         return Err("chat-server accepts configuration by environment only");
@@ -59,9 +69,7 @@ async fn run() -> Result<(), &'static str> {
     if internal_credential.is_empty() {
         return Err("INTERNAL_SERVICE_CREDENTIAL is required");
     }
-    let db = PgPoolOptions::new()
-        .max_connections(16)
-        .acquire_timeout(Duration::from_secs(5))
+    let db = pool_options()
         .connect_with(database()?)
         .await
         .map_err(|_| "database unavailable")?;
@@ -129,5 +137,17 @@ async fn main() -> ExitCode {
             eprintln!("chat-server: {msg}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_request_has_to_open_a_database_connection() {
+        let options = pool_options();
+        assert_eq!(options.get_min_connections(), DB_CONNECTIONS);
+        assert_eq!(options.get_max_connections(), DB_CONNECTIONS);
     }
 }
