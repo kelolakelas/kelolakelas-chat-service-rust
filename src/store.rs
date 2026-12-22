@@ -107,7 +107,7 @@ pub(crate) async fn system_message(
     body: &str,
     key: &str,
     deadline: Option<OffsetDateTime>,
-) -> Result<(Message, bool)> {
+) -> Result<(Conversation, Message, bool)> {
     let mut tx = db.begin().await?;
     let room = lock_room(&mut tx, &input).await?;
     if let Some(deadline) = deadline {
@@ -131,7 +131,7 @@ pub(crate) async fn system_message(
         }
     };
     tx.commit().await?;
-    Ok((message, created))
+    Ok((room, message, created))
 }
 
 pub(crate) async fn lifecycle_message<F>(
@@ -139,7 +139,7 @@ pub(crate) async fn lifecycle_message<F>(
     input: NewConversation,
     proof: &crate::internal::LifecycleProof,
     refresh: F,
-) -> Result<(Message, bool)>
+) -> Result<(Conversation, Message, bool)>
 where
     F: std::future::Future<Output = Result<crate::internal::LifecycleProof>>,
 {
@@ -155,7 +155,7 @@ where
             return Err(Error::NotFound);
         }
         tx.commit().await?;
-        return Ok((message, false));
+        return Ok((room, message, false));
     }
     // Resolve the projection again under the room lock: settlement or expiry
     // can change the body while the transaction waits. The service verifies
@@ -169,7 +169,7 @@ where
         .fetch_optional(&mut *tx).await?.ok_or(Error::PaymentLinkInactive)?;
     advance_last_message(&mut tx, &message).await?;
     tx.commit().await?;
-    Ok((message, true))
+    Ok((room, message, true))
 }
 
 pub(crate) async fn list(

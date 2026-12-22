@@ -19,7 +19,8 @@ struct Claims {
     nbf: Option<f64>,
 }
 
-pub(crate) fn authenticate(headers: &HeaderMap, secret: &[u8]) -> Result<Actor> {
+/// The actor and the token expiry in whole Unix seconds, when it has one.
+pub(crate) fn authenticate(headers: &HeaderMap, secret: &[u8]) -> Result<(Actor, Option<f64>)> {
     let (scheme, token) = headers
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -31,7 +32,7 @@ pub(crate) fn authenticate(headers: &HeaderMap, secret: &[u8]) -> Result<Actor> 
     parse(token, secret).ok_or(Error::Unauthorized)
 }
 
-fn parse(token: &str, secret: &[u8]) -> Option<Actor> {
+fn parse(token: &str, secret: &[u8]) -> Option<(Actor, Option<f64>)> {
     if secret.is_empty() {
         return None;
     }
@@ -68,7 +69,7 @@ fn parse(token: &str, secret: &[u8]) -> Option<Actor> {
     if user.is_nil() || (!parent && tenant.is_nil()) {
         return None;
     }
-    Some(Actor {
+    let actor = Actor {
         user,
         tenant,
         parent,
@@ -80,7 +81,8 @@ fn parse(token: &str, secret: &[u8]) -> Option<Actor> {
             .member_id
             .and_then(|s| Uuid::parse_str(&s).ok())
             .unwrap_or_default(),
-    })
+    };
+    Some((actor, c.exp.map(f64::trunc)))
 }
 
 #[cfg(test)]
@@ -102,7 +104,13 @@ mod tests {
         let user = Uuid::new_v4();
         let tenant = Uuid::new_v4();
         let token = sign(json!({"user_id":user,"tenant_id":tenant}));
-        assert_eq!(parse(&token, b"test-secret").unwrap().tenant, tenant);
+        assert_eq!(parse(&token, b"test-secret").unwrap().0.tenant, tenant);
+        let expiring = sign(json!({"user_id":user,"tenant_id":tenant,"exp":4_000_000_000.9_f64}));
+        assert_eq!(parse(&token, b"test-secret").unwrap().1, None);
+        assert_eq!(
+            parse(&expiring, b"test-secret").unwrap().1,
+            Some(4_000_000_000.0)
+        );
         assert!(parse(&token, b"wrong").is_none());
         for c in [
             json!({"user_id":user}),
@@ -118,6 +126,7 @@ mod tests {
                 b"test-secret"
             )
             .unwrap()
+            .0
             .parent
         );
     }

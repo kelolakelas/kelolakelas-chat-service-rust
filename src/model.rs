@@ -77,3 +77,46 @@ pub(crate) fn visible(a: Actor, c: &Conversation, manage: bool, report: bool) ->
         _ => false,
     }
 }
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) fn parent() -> Actor {
+        Actor {
+            user: Uuid::new_v4(),
+            tenant: Uuid::nil(),
+            role: Uuid::nil(),
+            member: Uuid::nil(),
+            parent: true,
+        }
+    }
+
+    pub(crate) fn member() -> Actor {
+        Actor {
+            tenant: Uuid::new_v4(),
+            role: Uuid::new_v4(),
+            member: Uuid::new_v4(),
+            parent: false,
+            ..parent()
+        }
+    }
+
+    /// A room whose parent is `owner`.
+    pub(crate) fn room(kind: &str, owner: &Actor) -> Conversation {
+        Conversation {
+            id: Uuid::new_v4(),
+            tenant_id: Uuid::new_v4(),
+            kind: kind.into(),
+            subject_id: Uuid::new_v4(),
+            parent_user_id: Some(owner.user),
+            member_user_id: None,
+            context: Value::Null,
+            created_by_user_id: owner.user,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            last_message_at: None,
+            last_message: None,
+            unread_count: 0,
+        }
+    }
+}

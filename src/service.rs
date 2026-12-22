@@ -1,10 +1,12 @@
 use crate::{
     Academic, Error, Identity, Result,
+    hub::{Hub, Viewer},
     model::{Actor, Conversation, Message, NewConversation, visible},
     store,
 };
 use serde_json::json;
 use sqlx::PgPool;
+use std::sync::Arc;
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -12,6 +14,7 @@ pub struct Service {
     db: PgPool,
     identity: Identity,
     academic: Academic,
+    hub: Arc<Hub>,
 }
 
 impl Service {
@@ -20,7 +23,47 @@ impl Service {
             db,
             identity,
             academic,
+            hub: Hub::new(),
         }
+    }
+
+    pub(crate) fn hub(&self) -> &Arc<Hub> {
+        &self.hub
+    }
+
+    /// End every WebSocket with a normal close, including late arrivals.
+    pub fn close_sockets(&self) {
+        self.hub.close();
+    }
+
+    /// Wait until every WebSocket has finished its close.
+    pub async fn sockets_closed(&self) {
+        self.hub.sockets_closed().await;
+    }
+
+    /// Rights held now, kept for a connection's life. A failed check grants
+    /// nothing.
+    pub(crate) async fn rights(&self, actor: Actor) -> Viewer {
+        let active = self.active(actor).await.is_ok();
+        let manage = active && self.permission(actor, "chat:manage").await == Ok(true);
+        let report = active && self.permission(actor, "report:read").await == Ok(true);
+        Viewer {
+            actor,
+            active,
+            manage,
+            report,
+        }
+    }
+
+    // A replayed internal event is not published again.
+    fn published(
+        &self,
+        (room, message, created): (Conversation, Message, bool),
+    ) -> (Message, bool) {
+        if created {
+            self.hub.message(&room, &message);
+        }
+        (message, created)
     }
 
     async fn active(&self, a: Actor) -> Result<()> {
@@ -172,7 +215,10 @@ impl Service {
         if c.kind == "notification" {
             return Err(Error::Forbidden);
         }
-        store::send(&self.db, id, a, body, key).await
+        let message = store::send(&self.db, id, a, body, key).await?;
+        // As in Go, resending a client_message_id publishes the stored row again.
+        self.hub.message(&c, &message);
+        Ok(message)
     }
 
     pub(crate) async fn messages(
@@ -217,6 +263,7 @@ impl Service {
             None,
         )
         .await
+        .map(|stored| self.published(stored))
     }
 
     pub(crate) async fn payment_link(
@@ -260,6 +307,7 @@ impl Service {
             Some(input.invoice_expires_at),
         )
         .await
+        .map(|stored| self.published(stored))
     }
 
     pub(crate) async fn private_lifecycle(
@@ -285,11 +333,14 @@ impl Service {
             Ok(fresh)
         })
         .await
+        .map(|stored| self.published(stored))
     }
 
     pub(crate) async fn read(&self, a: Actor, id: Uuid) -> Result<()> {
-        self.get(a, id).await?;
-        store::read(&self.db, id, a.user).await
+        let room = self.get(a, id).await?;
+        store::read(&self.db, id, a.user).await?;
+        self.hub.read(&room, a.user);
+        Ok(())
     }
 }
 

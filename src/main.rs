@@ -1,3 +1,4 @@
+use axum::serve::ListenerExt;
 use kelolakelas_chat_service_rust::{Academic, Identity, Service, router};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use std::{env, future::IntoFuture, process::ExitCode, time::Duration};
@@ -6,6 +7,9 @@ use tokio::{
     signal::unix::{SignalKind, signal},
     sync::oneshot,
 };
+
+/// How long a peer may take to accept its close frame during shutdown.
+const SOCKET_CLOSE_WAIT: Duration = Duration::from_secs(5);
 
 fn value(key: &str, default: &str) -> String {
     env::var(key)
@@ -85,26 +89,25 @@ async fn run() -> Result<(), &'static str> {
     let mut interrupt = signal(SignalKind::interrupt()).map_err(|_| "signal handler failed")?;
     let listener = TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port))
         .await
-        .map_err(|_| "listen failed")?;
+        .map_err(|_| "listen failed")?
+        // Small event frames must not wait for the previous one to be acked.
+        .tap_io(|socket| {
+            let _ = socket.set_nodelay(true);
+        });
+    let service = Service::new(db, identity, academic);
     let (stop, done) = oneshot::channel();
-    let server = axum::serve(
-        listener,
-        router(
-            Service::new(db, identity, academic),
-            jwt,
-            internal_credential,
-        ),
-    )
-    .with_graceful_shutdown(async {
-        let _ = done.await;
-    })
-    .into_future();
+    let server = axum::serve(listener, router(service.clone(), jwt, internal_credential))
+        .with_graceful_shutdown(async {
+            let _ = done.await;
+        })
+        .into_future();
     tokio::pin!(server);
     tokio::select! {
         result=&mut server=>return result.map_err(|_|"HTTP server stopped"),
         _=term.recv()=>{},
         _=interrupt.recv()=>{},
     }
+    service.close_sockets();
     let _ = stop.send(());
     tokio::time::timeout(
         Duration::from_secs(timeout("SERVER_SHUTDOWN_TIMEOUT_SECONDS", 15)),
@@ -112,7 +115,11 @@ async fn run() -> Result<(), &'static str> {
     )
     .await
     .map_err(|_| "HTTP shutdown deadline exceeded")?
-    .map_err(|_| "HTTP shutdown failed")
+    .map_err(|_| "HTTP shutdown failed")?;
+    // Upgraded sockets are no longer HTTP connections. Give their close frames a
+    // bounded chance; a stalled reader is not a shutdown failure.
+    let _ = tokio::time::timeout(SOCKET_CLOSE_WAIT, service.sockets_closed()).await;
+    Ok(())
 }
 #[tokio::main]
 async fn main() -> ExitCode {
