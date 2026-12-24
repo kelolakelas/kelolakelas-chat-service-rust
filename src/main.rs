@@ -1,7 +1,6 @@
-use axum::serve::ListenerExt;
-use kelolakelas_chat_service_rust::{Academic, Identity, Service, router};
+use kelolakelas_chat_service_rust::{Academic, Identity, Limits, Service, router, serve};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
-use std::{env, future::IntoFuture, process::ExitCode, time::Duration};
+use std::{env, process::ExitCode, time::Duration};
 use tokio::{
     net::TcpListener,
     signal::unix::{SignalKind, signal},
@@ -20,7 +19,7 @@ fn value(key: &str, default: &str) -> String {
 }
 fn timeout(key: &str, default: u64) -> u64 {
     value(key, "")
-        .parse()
+        .parse::<u64>()
         .ok()
         .filter(|v| *v > 0)
         .unwrap_or(default)
@@ -93,25 +92,28 @@ async fn run() -> Result<(), &'static str> {
     let port = value("PORT", "8083")
         .parse::<u16>()
         .map_err(|_| "invalid PORT")?;
+    // Go's `seconds()`: a positive whole number of seconds, anything else is
+    // the Go default. Applied to the real listener, not to the router tests.
+    let limits = Limits {
+        read_header: Duration::from_secs(timeout("SERVER_READ_HEADER_TIMEOUT_SECONDS", 5)),
+        read: Duration::from_secs(timeout("SERVER_READ_TIMEOUT_SECONDS", 30)),
+        write: Duration::from_secs(timeout("SERVER_WRITE_TIMEOUT_SECONDS", 60)),
+        idle: Duration::from_secs(timeout("SERVER_IDLE_TIMEOUT_SECONDS", 120)),
+    };
     let mut term = signal(SignalKind::terminate()).map_err(|_| "signal handler failed")?;
     let mut interrupt = signal(SignalKind::interrupt()).map_err(|_| "signal handler failed")?;
     let listener = TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port))
         .await
-        .map_err(|_| "listen failed")?
-        // Small event frames must not wait for the previous one to be acked.
-        .tap_io(|socket| {
-            let _ = socket.set_nodelay(true);
-        });
+        .map_err(|_| "listen failed")?;
     let service = Service::new(db, identity, academic);
-    let (stop, done) = oneshot::channel();
-    let server = axum::serve(listener, router(service.clone(), jwt, internal_credential))
-        .with_graceful_shutdown(async {
-            let _ = done.await;
-        })
-        .into_future();
+    let app = router(service.clone(), jwt, internal_credential);
+    let (stop, done) = oneshot::channel::<()>();
+    let server = listening(listener, app, limits, async move {
+        let _ = done.await;
+    });
     tokio::pin!(server);
     tokio::select! {
-        result=&mut server=>return result.map_err(|_|"HTTP server stopped"),
+        result=&mut server=>return result,
         _=term.recv()=>{},
         _=interrupt.recv()=>{},
     }
@@ -129,9 +131,25 @@ async fn run() -> Result<(), &'static str> {
     let _ = tokio::time::timeout(SOCKET_CLOSE_WAIT, service.sockets_closed()).await;
     Ok(())
 }
-#[tokio::main]
-async fn main() -> ExitCode {
-    match run().await {
+
+/// Serve `app` on `listener` until `shutdown` resolves, then stop accepting and
+/// wait for in-flight connections to finish. Thin alias so the binary reads
+/// like the Go `cmd/server` entrypoint.
+async fn listening(
+    listener: TcpListener,
+    app: axum::Router,
+    limits: Limits,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> Result<(), &'static str> {
+    serve(listener, app, limits, shutdown).await
+}
+
+fn main() -> ExitCode {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    match runtime.block_on(run()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
             eprintln!("chat-server: {msg}");
@@ -149,5 +167,37 @@ mod tests {
         let options = pool_options();
         assert_eq!(options.get_min_connections(), DB_CONNECTIONS);
         assert_eq!(options.get_max_connections(), DB_CONNECTIONS);
+    }
+
+    /// Go `cmd/server/main.go` `seconds()`: only a positive whole number is
+    /// accepted (no upper bound); `""`, `"abc"`, `"0"`, `"-1"`, `"1.5"` and
+    /// `" 5"` all fall back to the default 5/30/60/120.
+    #[test]
+    fn server_timeout_env_follows_go_seconds_fallback() {
+        let defaults = [5, 30, 60, 120];
+        let keys = [
+            "SERVER_READ_HEADER_TIMEOUT_SECONDS",
+            "SERVER_READ_TIMEOUT_SECONDS",
+            "SERVER_WRITE_TIMEOUT_SECONDS",
+            "SERVER_IDLE_TIMEOUT_SECONDS",
+        ];
+        for raw in ["", "abc", "0", "-1", "1.5", " 5", "+5", "5 "] {
+            // SAFETY: the test is the only user of these variables.
+            unsafe { env::set_var(keys[0], raw) };
+            assert_eq!(timeout(keys[0], 5), 5, "{raw:?}");
+        }
+        unsafe { env::set_var(keys[0], "7") };
+        assert_eq!(timeout(keys[0], 5), 7);
+        unsafe { env::set_var(keys[0], "86400") };
+        assert_eq!(timeout(keys[0], 5), 86_400);
+        unsafe { env::remove_var(keys[0]) };
+        assert_eq!(timeout(keys[0], 5), 5);
+        assert_eq!(
+            keys.iter()
+                .zip(defaults)
+                .map(|(key, default)| timeout(key, default))
+                .collect::<Vec<_>>(),
+            defaults.to_vec()
+        );
     }
 }
