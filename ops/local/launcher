@@ -14,6 +14,9 @@ case "$5" in
     254)
         printf '%s\n' '{"version":"kel.leaf-inputs/v1","issue":"KEL-254","binary":"chat-server","contracts":["gateway.http.post.f75abcd655a6d414","gateway.http.get.bd8aa576a35f14f7"]}'
         ;;
+    273)
+        printf '%s\n' '{"version":"kel.leaf-inputs/v1","issue":"KEL-273","binary":"chat-server","contracts":["gateway.http.get.bc60aff0edd71c38","gateway.http.post.bc60aff0edd71c38","gateway.http.get.0cb42da8eb0ffe03","gateway.http.get.cb3ac598036759d0","gateway.http.post.cb3ac598036759d0","gateway.http.post.94e2c3c299280e16"]}'
+        ;;
     *)
         printf '%s\n' 'unsupported launcher arguments' >&2
         exit 2

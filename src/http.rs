@@ -7,7 +7,7 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    body::{HttpBody, to_bytes},
+    body::HttpBody,
     extract::{Request, State},
     http::{Method, StatusCode, header},
     response::{IntoResponse, Response},
@@ -103,11 +103,102 @@ fn positive(raw: &str, default: i64, max: i64) -> Result<i64> {
         .ok_or(Error::Invalid)
 }
 
+// Go's per-request body decoder (handler.go:124-136, pinned 2ddc1be):
+// `json.NewDecoder(io.LimitReader(r.Body, 8192))`, `DisallowUnknownFields`,
+// one `Decode`, then a second `Decode` that must report `io.EOF`.
+//
+// Consequences that differ from serde_json's defaults:
+// - only the first 8192 bytes are ever read; an object that ends inside that
+//   prefix is accepted even when the client keeps sending padding past 8192;
+// - keys match struct fields case-insensitively ("Body", "CLIENT_MESSAGE_ID");
+// - duplicate keys are last-wins in document order, including keys differing
+//   only in case ("body" then "Body"); a later null leaves the zero value;
+// - an unknown key or a second top-level value is rejected.
+//
+// Every failure maps to `Error::Invalid` (400) with no detail.
+fn go_decode<T: DeserializeOwned>(prefix: &[u8]) -> Result<T> {
+    let mut de = serde_json::Deserializer::from_slice(prefix);
+    // Go's first Decode: an object (or null, which leaves a struct alone).
+    let raw = GoFields::deserialize(&mut de).map_err(|_| Error::Invalid)?;
+    // Go's second Decode must report io.EOF, which happens only when nothing
+    // but JSON whitespace follows the first value: a second top-level value or
+    // any other trailing byte is a rejection.
+    de.end().map_err(|_| Error::Invalid)?;
+    let mut map = serde_json::Map::new();
+    for (key, value) in raw.0 {
+        let canonical = go_canonical(&key).ok_or(Error::Invalid)?;
+        // `null` is kept: for the `Option<String>` fields it deserializes to
+        // None, which is Go's zero value, so `{"body":"x","body":null}` is ""
+        // exactly as Go's decoder leaves it.
+        map.insert(canonical.to_owned(), value);
+    }
+    serde_json::from_value::<T>(Value::Object(map)).map_err(|_| Error::Invalid)
+}
+
+/// The fields of the first JSON value in document order, as the body spelled
+/// them. Go's decoder walks the object once in order, so last-wins for
+/// duplicate keys (including `"body"` followed by `"Body"`) is document order;
+/// a `serde_json::Value` map would sort the keys instead.
+struct GoFields(Vec<(String, Value)>);
+impl<'de> Deserialize<'de> for GoFields {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct FieldsVisitor;
+        impl<'de> Visitor<'de> for FieldsVisitor {
+            type Value = GoFields;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object or null")
+            }
+            fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(GoFields(Vec::new()))
+            }
+            fn visit_map<M: MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> std::result::Result<Self::Value, M::Error> {
+                let mut fields = Vec::new();
+                while let Some(entry) = map.next_entry::<String, Value>()? {
+                    fields.push(entry);
+                }
+                Ok(GoFields(fields))
+            }
+        }
+        deserializer.deserialize_any(FieldsVisitor)
+    }
+}
+
+/// The public REST decode target fields, by JSON tag name: create
+/// `{kind, subject_id}`, send `{body, client_message_id}`. Both structs carry
+/// `deny_unknown_fields`, so a field of the other struct is still rejected.
+const GO_PUBLIC_FIELDS: &[&str] = &["kind", "subject_id", "body", "client_message_id"];
+
+fn go_canonical(key: &str) -> Option<&'static str> {
+    GO_PUBLIC_FIELDS
+        .iter()
+        .find(|field| field.eq_ignore_ascii_case(key))
+        .copied()
+}
+
 async fn decode<T: DeserializeOwned>(req: Request) -> Result<T> {
-    let body = to_bytes(req.into_body(), 8192)
-        .await
-        .map_err(|_| Error::Invalid)?;
-    serde_json::from_slice(&body).map_err(|_| Error::Invalid)
+    // io.LimitReader(r.Body, 8192): read at most 8192 bytes, then treat that
+    // boundary as EOF. Never buffer more.
+    let clock = req.extensions().get::<crate::Clock>().cloned();
+    let mut body = req.into_body();
+    let mut bytes = Vec::new();
+    while bytes.len() < 8192 {
+        let frame = std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)).await;
+        let Some(frame) = frame else { break };
+        let frame = frame.map_err(|_| Error::Invalid)?;
+        if let Ok(data) = frame.into_data() {
+            let remaining = 8192 - bytes.len();
+            bytes.extend_from_slice(&data[..remaining.min(data.len())]);
+        }
+    }
+    if let Some(clock) = clock {
+        // The body is consumed: Go's startBackgroundRead clears the read
+        // deadline so the handler is bounded by WriteTimeout only.
+        clock.clear_read();
+    }
+    go_decode(&bytes)
 }
 // Go's internal decoder reads at most 8192 bytes, then treats that boundary
 // as EOF. Keep the same bounded prefix semantics without buffering an
@@ -496,7 +587,7 @@ async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::body::Body;
+    use axum::body::{Body, to_bytes};
     use std::time::Duration;
     use tower::ServiceExt;
     #[test]
@@ -886,7 +977,119 @@ mod tests {
             input.invoice_expires_at,
             OffsetDateTime::parse("2000-01-01T00:00:00Z", &Rfc3339).unwrap()
         );
-        // Public decoding intentionally retains serde's duplicate-field rejection.
-        assert!(serde_json::from_str::<Send>(r#"{"body":"first","body":"second"}"#).is_err());
+        // Public decoding is go_decode, not serde's derived struct decoder:
+        // it accepts duplicate keys in document order (last wins).
+        let send: Send = go_decode(br#"{"body":"first","body":"second"}"#).unwrap();
+        assert_eq!(send.body.as_deref(), Some("second"));
+    }
+
+    /// The public REST decoder must behave like Go handler.go:124-136 on the
+    /// pinned 2ddc1be binary: a prefix of at most 8192 bytes, case-insensitive
+    /// field names, document-order last-wins for duplicate keys, unknown
+    /// fields and trailing values rejected.
+    #[test]
+    fn public_decode_matches_go_prefix_unknown_and_duplicate_rules() {
+        let send = |raw: &str| go_decode::<Send>(raw.as_bytes());
+        // `decode` hands the decoder at most the first 8192 bytes; every case
+        // below is expressed as the bytes that actually reach the decoder.
+        let prefix = |raw: &str| -> String { raw[..raw.len().min(8192)].to_owned() };
+        let ok = |raw: String, body: &str, key: &str| {
+            let bytes = prefix(&raw);
+            let decoded = match go_decode::<Send>(bytes.as_bytes()) {
+                Ok(decoded) => decoded,
+                Err(e) => panic!("rejected {e:?}: {:?}", &raw[..raw.len().min(80)]),
+            };
+            assert_eq!(decoded.body.as_deref(), Some(body));
+            assert_eq!(decoded.client_message_id.as_deref(), Some(key));
+        };
+        let message = |text: &str, key: &str, pad: Option<usize>, suffix: &str| {
+            let mut raw = json!({"body": text, "client_message_id": key}).to_string();
+            if let Some(size) = pad {
+                raw.push_str(&" ".repeat(size - raw.len()));
+                raw.push_str(suffix);
+            }
+            raw
+        };
+        // Object ending before 8192 with spaces past 8192: accepted, only the
+        // prefix is ever read.
+        ok(message("pad", "k-pad", Some(9000), ""), "pad", "k-pad");
+        // Exact 8192-byte padded object: accepted.
+        ok(
+            message("exact", "k-exact", Some(8192), ""),
+            "exact",
+            "k-exact",
+        );
+        // Object padded to 8192 followed by bytes past the prefix: ignored.
+        ok(
+            message("padg", "k-padg", Some(8192), "xxxx"),
+            "padg",
+            "k-padg",
+        );
+        // Truncated before the object closes at the prefix boundary.
+        let cut = format!(r#"{{"body":"{}"#, "c".repeat(9000));
+        assert_eq!(send(&prefix(&cut)).err(), Some(Error::Invalid));
+        // Leading whitespace filling the whole prefix before `{`.
+        let lead = format!("{}{{}}", " ".repeat(8192));
+        assert_eq!(send(&prefix(&lead)).err(), Some(Error::Invalid));
+        // Capitalised field names match case-insensitively, both routes.
+        ok(
+            json!({"Body": "cap", "Client_Message_ID": "k-cap"}).to_string(),
+            "cap",
+            "k-cap",
+        );
+        let create = go_decode::<Create>(br#"{"Kind":"staff","SUBJECT_ID":null}"#).unwrap();
+        assert_eq!(create.kind.as_deref(), Some("staff"));
+        // Duplicate keys: last value wins in document order, also when the
+        // duplicate differs only in case.
+        ok(
+            r#"{"body":"first","body":"dup","client_message_id":"k-dup"}"#.into(),
+            "dup",
+            "k-dup",
+        );
+        ok(
+            r#"{"body":"low","Body":"high","client_message_id":"k-dupcase"}"#.into(),
+            "high",
+            "k-dupcase",
+        );
+        ok(
+            r#"{"Body":"high","body":"low","client_message_id":"k-dupcase2"}"#.into(),
+            "low",
+            "k-dupcase2",
+        );
+        // A later null leaves the zero value, as Go's decoder does.
+        let nulled = go_decode::<Send>(br#"{"body":"x","body":null}"#).unwrap();
+        assert_eq!(nulled.body, None);
+        // Unknown field is rejected on both routes.
+        for raw in [
+            r#"{"body":"u","client_message_id":"k-u","extra":1}"#,
+            r#"{"kind":"staff","extra":true}"#,
+            r#"{"body":"u","kind":"staff"}"#,
+        ] {
+            assert_eq!(
+                go_decode::<Send>(raw.as_bytes()).err(),
+                Some(Error::Invalid)
+            );
+            assert_eq!(
+                go_decode::<Create>(raw.as_bytes()).err(),
+                Some(Error::Invalid)
+            );
+        }
+        // A second top-level object is rejected (Go's second Decode is not
+        // io.EOF), and so is any trailing garbage inside the prefix.
+        assert_eq!(
+            send(r#"{"body":"two","client_message_id":"k-two"}{"body":"second"}"#).err(),
+            Some(Error::Invalid)
+        );
+        assert_eq!(
+            send(r#"{"body":"two","client_message_id":"k-two"} x"#).err(),
+            Some(Error::Invalid)
+        );
+        // Arrays, scalars and empty bodies are rejected; null decodes to the
+        // zero struct like Go.
+        for raw in ["[]", "1", "\"x\"", "", " ", "{"] {
+            assert_eq!(send(raw).err(), Some(Error::Invalid), "{raw:?}");
+        }
+        let null: Send = go_decode(b"null").unwrap();
+        assert_eq!((null.body, null.client_message_id), (None, None));
     }
 }
