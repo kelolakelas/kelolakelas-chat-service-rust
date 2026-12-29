@@ -31,6 +31,15 @@ impl Service {
         &self.hub
     }
 
+    pub(crate) async fn database_ready(&self) -> bool {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            sqlx::query("SELECT 1").execute(&self.db),
+        )
+        .await
+        .is_ok_and(|result| result.is_ok())
+    }
+
     /// End every WebSocket with a normal close, including late arrivals.
     pub fn close_sockets(&self) {
         self.hub.close();
