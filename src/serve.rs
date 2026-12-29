@@ -105,6 +105,10 @@ mod tests {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://localhost/chat")
             .unwrap();
+        router_with_pool(pool)
+    }
+
+    fn router_with_pool(pool: sqlx::PgPool) -> Router {
         let service = Service::new(
             pool,
             crate::Identity::new("localhost:50051", Duration::from_millis(50)).unwrap(),
@@ -165,6 +169,58 @@ mod tests {
             .await
         });
         (address, tx, handle)
+    }
+
+    #[tokio::test]
+    async fn stalled_database_times_out_without_affecting_liveness() {
+        // Accept the TCP connection but never finish the PostgreSQL handshake.
+        let database = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "postgres://user:secret@{}/chat",
+            database.local_addr().unwrap()
+        );
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy(&url)
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(serve(
+            listener,
+            router_with_pool(pool),
+            limits(5, 30, 30, 120),
+            std::future::pending(),
+        ));
+
+        let mut socket = TcpStream::connect(address).await.unwrap();
+        socket
+            .write_all(b"GET /ready HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let (_connection, _) = tokio::time::timeout(Duration::from_secs(3), database.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let (head, body) = read_response(&mut socket, Duration::from_secs(3)).await;
+        assert!(head.starts_with("HTTP/1.1 503 "));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({
+                "status": "unavailable",
+                "service": "chat-service",
+                "components": {"database": "unavailable"}
+            })
+        );
+
+        socket
+            .write_all(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let (head, body) = read_response(&mut socket, Duration::from_secs(3)).await;
+        assert!(head.starts_with("HTTP/1.1 200 "));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({"status": "healthy", "service": "chat-service"})
+        );
     }
 
     /// Go's `Server.Shutdown`: an idle keep-alive connection is closed at once

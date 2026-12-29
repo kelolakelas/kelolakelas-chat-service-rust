@@ -47,6 +47,7 @@ pub fn router(service: Service, secret: String, internal_credential: String) -> 
             "/health",
             get(|| async { Json(json!({"status":"healthy","service":"chat-service"})) }),
         )
+        .route("/ready", get(ready))
         .route(BASE, any(dispatch))
         .route(&format!("{BASE}/"), any(dispatch))
         .route(&format!("{BASE}/{{*path}}"), any(dispatch))
@@ -62,6 +63,22 @@ pub fn router(service: Service, secret: String, internal_credential: String) -> 
             credential,
             tickets: Arc::default(),
         })
+}
+
+async fn ready(State(app): State<App>) -> (StatusCode, Json<Value>) {
+    let (code, status) = if app.service.database_ready().await {
+        (StatusCode::OK, "healthy")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+    };
+    (
+        code,
+        Json(json!({
+            "status": status,
+            "service": "chat-service",
+            "components": {"database": status}
+        })),
+    )
 }
 
 fn envelope(code: u16, message: &str, data: Value) -> Response {
