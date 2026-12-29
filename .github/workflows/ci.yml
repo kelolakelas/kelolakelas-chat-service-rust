@@ -27,6 +27,8 @@ jobs:
         run: cargo test --locked --all-features
       - name: Build
         run: cargo build --locked --all-features
+      - name: Verify Linux server image, HTTPS and graceful shutdown
+        run: bash ci/image.sh
       - name: Install pinned cargo-audit 0.23.0
         run: |
           curl -fsSL -o /tmp/cargo-audit.tgz https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-gnu-v0.23.0.tgz
