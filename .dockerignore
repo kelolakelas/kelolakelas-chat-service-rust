@@ -1,0 +1,12 @@
+**
+!Cargo.toml
+!Cargo.lock
+!src/
+!src/**
+!examples/
+!examples/https_check.rs
+**/.env*
+**/*.pem
+**/*.key
+**/fixtures/
+**/tests/
