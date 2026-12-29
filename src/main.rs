@@ -47,14 +47,28 @@ fn database() -> Result<PgConnectOptions, &'static str> {
     };
     Ok(options.options([("timezone", "UTC")]))
 }
+fn parse_max_connections(raw: Option<&str>, default: u32) -> Result<u32, &'static str> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(default),
+        Some(value) => value
+            .parse::<u32>()
+            .ok()
+            .filter(|n| *n >= 1)
+            .ok_or("invalid DB_MAX_CONNECTIONS"),
+    }
+}
 /// Every connection is opened before the listener and kept open. A WebSocket
 /// rechecks access in the database before each frame, so a recheck that has to
 /// open a connection can outlast the 16-event buffer and evict a healthy reader.
-fn pool_options() -> PgPoolOptions {
+fn pool_options_with(connections: u32) -> PgPoolOptions {
     PgPoolOptions::new()
-        .max_connections(DB_CONNECTIONS)
-        .min_connections(DB_CONNECTIONS)
+        .max_connections(connections)
+        .min_connections(connections)
         .acquire_timeout(Duration::from_secs(5))
+}
+#[cfg(test)]
+fn pool_options() -> PgPoolOptions {
+    pool_options_with(DB_CONNECTIONS)
 }
 async fn run() -> Result<(), &'static str> {
     if env::args_os().len() != 1 {
@@ -68,7 +82,11 @@ async fn run() -> Result<(), &'static str> {
     if internal_credential.is_empty() {
         return Err("INTERNAL_SERVICE_CREDENTIAL is required");
     }
-    let db = pool_options()
+    let db_connections = parse_max_connections(
+        env::var("DB_MAX_CONNECTIONS").ok().as_deref(),
+        DB_CONNECTIONS,
+    )?;
+    let db = pool_options_with(db_connections)
         .connect_with(database()?)
         .await
         .map_err(|_| "database unavailable")?;
@@ -167,6 +185,25 @@ mod tests {
         let options = pool_options();
         assert_eq!(options.get_min_connections(), DB_CONNECTIONS);
         assert_eq!(options.get_max_connections(), DB_CONNECTIONS);
+    }
+
+    #[test]
+    fn max_connections_parsing_and_override() {
+        assert_eq!(
+            parse_max_connections(None, DB_CONNECTIONS),
+            Ok(DB_CONNECTIONS)
+        );
+        assert_eq!(
+            parse_max_connections(Some(""), DB_CONNECTIONS),
+            Ok(DB_CONNECTIONS)
+        );
+        assert_eq!(parse_max_connections(Some("4"), DB_CONNECTIONS), Ok(4));
+        assert!(parse_max_connections(Some("0"), DB_CONNECTIONS).is_err());
+        assert!(parse_max_connections(Some("-1"), DB_CONNECTIONS).is_err());
+        assert!(parse_max_connections(Some("abc"), DB_CONNECTIONS).is_err());
+        let options = pool_options_with(4);
+        assert_eq!(options.get_min_connections(), 4);
+        assert_eq!(options.get_max_connections(), 4);
     }
 
     /// Go `cmd/server/main.go` `seconds()`: only a positive whole number is
