@@ -1,6 +1,6 @@
 use crate::{
     Error, Result, Service,
-    auth::authenticate,
+    auth::authenticate_any,
     internal::{LifecycleInput, PaymentLinkInput},
     ticket::Tickets,
     ws,
@@ -35,13 +35,34 @@ const INTERNAL_CREDENTIAL: &str = "x-internal-service-credential";
 struct App {
     service: Service,
     secret: Arc<[u8]>,
+    previous_secret: Option<Arc<[u8]>>,
     credential: Option<digest::Digest>,
+    previous_credential: Option<digest::Digest>,
     tickets: Arc<Tickets>,
 }
 
 pub fn router(service: Service, secret: String, internal_credential: String) -> Router {
+    router_with_previous(service, secret, None, internal_credential, None)
+}
+
+pub fn router_with_previous(
+    service: Service,
+    secret: String,
+    previous_secret: Option<String>,
+    internal_credential: String,
+    previous_internal_credential: Option<String>,
+) -> Router {
     let credential = (!internal_credential.is_empty())
         .then(|| digest::digest(&digest::SHA256, internal_credential.as_bytes()));
+    let previous_credential = previous_internal_credential
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| digest::digest(&digest::SHA256, s.as_bytes()));
+    let previous_secret = previous_secret
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(|s| Arc::from(s.into_bytes()));
     let tickets = match service.redis() {
         Some(bus) => Arc::new(Tickets::with_redis(bus.clone())),
         None => Arc::new(Tickets::default()),
@@ -64,7 +85,9 @@ pub fn router(service: Service, secret: String, internal_credential: String) -> 
         .with_state(App {
             service,
             secret: Arc::from(secret.into_bytes()),
+            previous_secret,
             credential,
+            previous_credential,
             tickets,
         })
 }
@@ -444,7 +467,8 @@ async fn internal_write(app: &App, req: Request) -> Result<Response> {
         .get(INTERNAL_CREDENTIAL)
         .map(|v| v.as_bytes())
         .unwrap_or_default();
-    if !credential_ok(app.credential, provided) {
+    if !credential_ok(app.credential, provided) && !credential_ok(app.previous_credential, provided)
+    {
         return Ok(envelope(
             401,
             "Invalid internal service credential",
@@ -528,7 +552,8 @@ async fn issue_ticket(State(app): State<App>, req: Request) -> Result<Response> 
     if req.method() != Method::POST {
         return Ok(envelope(405, "Method not allowed", Value::Null));
     }
-    let (actor, exp) = authenticate(req.headers(), &app.secret)?;
+    let (actor, exp) =
+        authenticate_any(req.headers(), &app.secret, app.previous_secret.as_deref())?;
     let (ticket, expires_at) = app
         .tickets
         .issue(actor, exp, OffsetDateTime::now_utc())
@@ -572,7 +597,7 @@ async fn open_socket(State(app): State<App>, req: Request) -> Response {
 }
 
 async fn dispatch(State(app): State<App>, req: Request) -> Result<Response> {
-    let (a, _) = authenticate(req.headers(), &app.secret)?;
+    let (a, _) = authenticate_any(req.headers(), &app.secret, app.previous_secret.as_deref())?;
     let method = req.method().clone();
     let path = req
         .uri()

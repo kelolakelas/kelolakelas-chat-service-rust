@@ -17,7 +17,7 @@ mod store;
 mod ticket;
 mod ws;
 
-pub use http::router;
+pub use http::{router, router_with_previous};
 pub use limits::{Clock, Limited, Limits, track};
 pub use peers::{Academic, Identity};
 pub use push::{PushConfig, PushWorker};
