@@ -15,16 +15,65 @@ jobs:
   gate:
     name: gate
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: keltest
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 127.0.0.1:55493:5432
+        options: >-
+          --health-cmd "pg_isready -U keltest"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 127.0.0.1:16379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: kelolakelas/kelolakelas-api-gateway-rust
+          ref: b1752b315786d5273290a3b6be3da71df0f4d8a8
+          path: .ci/db
+          sparse-checkout: ops/database
+          persist-credentials: false
       - name: Install pinned Rust toolchain
         run: rustup show
+      - name: Bootstrap Chat test database
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: "55493"
+          PGUSER: keltest
+        run: |
+          createdb kel_chat_test
+          python3 -B - <<'PY'
+          import glob, os, subprocess
+          files = glob.glob(".ci/db/ops/database/migrations/chat/*.up.sql")
+          files.sort(key=lambda p: int(os.path.basename(p).split("_")[0]))
+          assert files, "no chat migration files found"
+          for path in files:
+              subprocess.run(["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-d", "kel_chat_test", "-f", path], check=True)
+          PY
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Lint
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
-      - name: Test
-        run: cargo test --locked --all-features
+      - name: Test (unit + PostgreSQL + Redis integration)
+        env:
+          CI_REQUIRE_DB_TESTS: "1"
+          CI_REQUIRE_REDIS_TESTS: "1"
+          TEST_DATABASE_URL: postgres://keltest@127.0.0.1:55493/kel_chat_test?sslmode=disable
+          TEST_REDIS_URL: redis://127.0.0.1:16379
+        run: cargo test --locked --all-features -- --include-ignored
       - name: Build
         run: cargo build --locked --all-features
       - name: Verify Linux server image, HTTPS and graceful shutdown
