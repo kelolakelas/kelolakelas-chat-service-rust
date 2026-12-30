@@ -426,3 +426,20 @@ impl Write for Limited {
         AsyncWrite::is_write_vectored(self)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deadline_arm_passed_and_clear() {
+        let mut d = Deadline::default();
+        assert!(!d.passed());
+        d.arm(Some(Instant::now() - Duration::from_millis(1)));
+        assert!(d.passed());
+        d.clear();
+        assert!(!d.passed());
+        d.arm(Some(Instant::now() + Duration::from_secs(10)));
+        assert!(!d.passed());
+    }
+}

@@ -170,4 +170,38 @@ pub(crate) mod tests {
             unread_count: 0,
         }
     }
+
+    #[test]
+    fn visibility_enforces_actor_kind_tenant_and_permissions() {
+        let p = parent();
+        let other_p = parent();
+        let mut r = room("schedule_request", &p);
+        assert!(visible(p, &r, false, false));
+        assert!(!visible(other_p, &r, false, false));
+
+        let mut nil_actor = p;
+        nil_actor.user = Uuid::nil();
+        assert!(!visible(nil_actor, &r, true, true));
+
+        let mut same_tenant = member();
+        same_tenant.tenant = r.tenant_id;
+        let mut other_tenant = member();
+        other_tenant.tenant = Uuid::new_v4();
+        assert!(visible(same_tenant, &r, true, false));
+        assert!(!visible(same_tenant, &r, false, true));
+        assert!(!visible(other_tenant, &r, true, true));
+
+        r.kind = "report".into();
+        assert!(visible(same_tenant, &r, false, true));
+        assert!(!visible(same_tenant, &r, true, false));
+
+        r.kind = "staff".into();
+        r.member_user_id = Some(same_tenant.user);
+        assert!(visible(same_tenant, &r, false, false));
+        assert!(!visible(p, &r, true, true));
+
+        let routing = RoomRouting::from(&r);
+        assert!(visible_routing(same_tenant, &routing, false, false));
+        assert!(!visible_routing(other_tenant, &routing, true, true));
+    }
 }
