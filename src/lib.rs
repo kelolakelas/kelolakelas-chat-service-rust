@@ -7,6 +7,7 @@ mod internal;
 mod limits;
 mod model;
 mod peers;
+mod push;
 mod redis_bus;
 #[cfg(test)]
 mod redis_integration;
@@ -19,6 +20,7 @@ mod ws;
 pub use http::router;
 pub use limits::{Clock, Limited, Limits, track};
 pub use peers::{Academic, Identity};
+pub use push::{PushConfig, PushWorker};
 pub use redis_bus::RedisBus;
 pub use serve::serve;
 pub use service::Service;

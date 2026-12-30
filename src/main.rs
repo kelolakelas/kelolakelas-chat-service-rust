@@ -1,4 +1,6 @@
-use kelolakelas_chat_service_rust::{Academic, Identity, Limits, RedisBus, Service, router, serve};
+use kelolakelas_chat_service_rust::{
+    Academic, Identity, Limits, PushConfig, PushWorker, RedisBus, Service, router, serve,
+};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use std::{env, process::ExitCode, time::Duration};
 use tokio::{
@@ -124,6 +126,9 @@ async fn run() -> Result<(), &'static str> {
         .await
         .map_err(|_| "listen failed")?;
     let redis = RedisBus::from_env()?;
+    let push_cfg = PushConfig::from_env()?;
+    let (push_stop, push_stop_rx) = tokio::sync::watch::channel(false);
+    let push_task = PushWorker::build(db.clone(), &push_cfg)?.map(|w| w.spawn(push_stop_rx));
     let service = Service::new_with_redis(db, identity, academic, redis);
     let app = router(service.clone(), jwt, internal_credential);
     let (stop, done) = oneshot::channel::<()>();
@@ -132,10 +137,14 @@ async fn run() -> Result<(), &'static str> {
     });
     tokio::pin!(server);
     tokio::select! {
-        result=&mut server=>return result,
+        result=&mut server=>{
+            let _ = push_stop.send(true);
+            return result;
+        },
         _=term.recv()=>{},
         _=interrupt.recv()=>{},
     }
+    let _ = push_stop.send(true);
     service.close_sockets();
     let _ = stop.send(());
     tokio::time::timeout(
@@ -148,6 +157,9 @@ async fn run() -> Result<(), &'static str> {
     // Upgraded sockets are no longer HTTP connections. Give their close frames a
     // bounded chance; a stalled reader is not a shutdown failure.
     let _ = tokio::time::timeout(SOCKET_CLOSE_WAIT, service.sockets_closed()).await;
+    if let Some(task) = push_task {
+        let _ = tokio::time::timeout(SOCKET_CLOSE_WAIT, task).await;
+    }
     Ok(())
 }
 

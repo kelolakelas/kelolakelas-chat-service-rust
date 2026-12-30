@@ -321,13 +321,34 @@ impl InternalFields {
     }
 
     fn notification(&self) -> Result<NotifyInput> {
-        self.allow(&["tenant_id", "parent_user_id", "body", "idempotency_key"])?;
+        self.allow(&[
+            "tenant_id",
+            "parent_user_id",
+            "body",
+            "idempotency_key",
+            "kind",
+            "enrollment_id",
+            "transaction_id",
+        ])?;
+        let kind = crate::push::PushMeta::parse_kind(&self.text("kind")).ok_or(Error::Invalid)?;
+        let opt_uuid = |name: &str| -> Result<Option<Uuid>> {
+            let raw = self.text(name);
+            if raw.trim().is_empty() {
+                return Ok(None);
+            }
+            Ok(Some(nonzero(internal_uuid(&raw)?)?))
+        };
         // Go decodes these IDs as strings and parses only the final value.
         Ok(NotifyInput {
             tenant_id: nonzero(internal_uuid(&self.text("tenant_id"))?)?,
             parent_user_id: nonzero(internal_uuid(&self.text("parent_user_id"))?)?,
             body: self.text("body"),
             idempotency_key: self.text("idempotency_key"),
+            meta: crate::push::PushMeta {
+                kind,
+                enrollment_id: opt_uuid("enrollment_id")?,
+                transaction_id: opt_uuid("transaction_id")?,
+            },
         })
     }
 
@@ -374,6 +395,7 @@ struct NotifyInput {
     parent_user_id: Uuid,
     body: String,
     idempotency_key: String,
+    meta: crate::push::PushMeta,
 }
 
 fn nonzero(value: Uuid) -> Result<Uuid> {
@@ -440,6 +462,7 @@ async fn internal_write(app: &App, req: Request) -> Result<Response> {
                     input.parent_user_id,
                     &input.body,
                     &input.idempotency_key,
+                    input.meta,
                 )
                 .await?
         }
