@@ -1,6 +1,10 @@
-//! In-memory fan-out for one process. Broadcasts never wait for a reader.
-use crate::model::{Actor, Conversation, Message, visible};
-use serde::Serialize;
+//! WebSocket fan-out hub. Delivers locally in-process and optionally relays
+//! events across replicas via Redis Pub/Sub. Broadcasts never wait for a reader.
+use crate::{
+    model::{Actor, Conversation, Message, RoomRouting, visible_routing},
+    redis_bus::RedisBus,
+};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -48,6 +52,13 @@ enum Payload<'a> {
     },
 }
 
+#[derive(Serialize, Deserialize)]
+struct BusEnvelope {
+    origin: Uuid,
+    room: RoomRouting,
+    payload: String,
+}
+
 #[derive(Default)]
 struct State {
     connections: HashMap<u64, (Viewer, Sender<Event>)>,
@@ -58,6 +69,8 @@ struct State {
 pub(crate) struct Hub {
     state: Mutex<State>,
     sockets: watch::Sender<usize>,
+    bus: Option<Arc<RedisBus>>,
+    shutdown: watch::Sender<bool>,
 }
 
 /// One registered connection. `events` ends after the queued events when the
@@ -86,10 +99,41 @@ impl Drop for SocketGuard {
 
 impl Hub {
     pub fn new() -> Arc<Self> {
+        let (shutdown, _) = watch::channel(false);
         Arc::new(Self {
             state: Mutex::default(),
             sockets: watch::Sender::new(0),
+            bus: None,
+            shutdown,
         })
+    }
+
+    pub fn with_redis(bus: Arc<RedisBus>) -> Arc<Self> {
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let hub = Arc::new(Self {
+            state: Mutex::default(),
+            sockets: watch::Sender::new(0),
+            bus: Some(bus.clone()),
+            shutdown,
+        });
+        let weak = Arc::downgrade(&hub);
+        let local_node = bus.node_id();
+        bus.spawn_subscriber(
+            move |raw| {
+                let Some(hub) = weak.upgrade() else {
+                    return;
+                };
+                let Ok(envelope) = serde_json::from_str::<BusEnvelope>(&raw) else {
+                    return;
+                };
+                if envelope.origin == local_node {
+                    return;
+                }
+                hub.deliver_local(&envelope.room, Arc::from(envelope.payload));
+            },
+            shutdown_rx,
+        );
+        hub
     }
 
     pub fn track(self: &Arc<Self>) -> SocketGuard {
@@ -122,13 +166,10 @@ impl Hub {
         })
     }
 
-    fn broadcast(&self, room: &Conversation, payload: &Payload) {
-        let Ok(payload) = serde_json::to_string(payload) else {
-            return;
-        };
+    fn deliver_local(&self, room: &RoomRouting, payload: Arc<str>) {
         let event = Event {
             room: room.id,
-            payload: payload.into(),
+            payload,
         };
         // Dropping the sender of a full connection evicts that slow reader.
         self.state
@@ -137,9 +178,31 @@ impl Hub {
             .connections
             .retain(|_, (v, sender)| {
                 !v.active
-                    || !visible(v.actor, room, v.manage, v.report)
+                    || !visible_routing(v.actor, room, v.manage, v.report)
                     || sender.try_send(event.clone()).is_ok()
             });
+    }
+
+    fn broadcast(&self, room: &Conversation, payload: &Payload) {
+        let Ok(text) = serde_json::to_string(payload) else {
+            return;
+        };
+        let routing = RoomRouting::from(room);
+        self.deliver_local(&routing, Arc::from(text.as_str()));
+        if let Some(bus) = self.bus.clone() {
+            let envelope = BusEnvelope {
+                origin: bus.node_id(),
+                room: routing,
+                payload: text,
+            };
+            if let Ok(wire) = serde_json::to_string(&envelope)
+                && let Ok(handle) = tokio::runtime::Handle::try_current()
+            {
+                handle.spawn(async move {
+                    let _ = bus.publish(&wire).await;
+                });
+            }
+        }
     }
 
     pub fn message(&self, room: &Conversation, message: &Message) {
@@ -164,6 +227,7 @@ impl Hub {
     }
 
     pub fn close(&self) {
+        let _ = self.shutdown.send(true);
         let mut state = self.state.lock().expect("hub lock");
         state.closed = true;
         state.connections.clear();

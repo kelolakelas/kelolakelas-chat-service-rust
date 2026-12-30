@@ -1,15 +1,36 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Actor {
     pub user: Uuid,
     pub tenant: Uuid,
     pub role: Uuid,
     pub member: Uuid,
     pub parent: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RoomRouting {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub kind: String,
+    pub parent_user_id: Option<Uuid>,
+    pub member_user_id: Option<Uuid>,
+}
+
+impl From<&Conversation> for RoomRouting {
+    fn from(c: &Conversation) -> Self {
+        Self {
+            id: c.id,
+            tenant_id: c.tenant_id,
+            kind: c.kind.clone(),
+            parent_user_id: c.parent_user_id,
+            member_user_id: c.member_user_id,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
@@ -58,20 +79,50 @@ pub(crate) struct NewConversation {
 // Same kind allowlist and frozen visibility predicate as Go. Scope checks
 // must also precede pagination in SQL.
 pub(crate) fn visible(a: Actor, c: &Conversation, manage: bool, report: bool) -> bool {
+    visible_parts(
+        a,
+        c.tenant_id,
+        &c.kind,
+        c.parent_user_id,
+        c.member_user_id,
+        manage,
+        report,
+    )
+}
+
+pub(crate) fn visible_routing(a: Actor, r: &RoomRouting, manage: bool, report: bool) -> bool {
+    visible_parts(
+        a,
+        r.tenant_id,
+        &r.kind,
+        r.parent_user_id,
+        r.member_user_id,
+        manage,
+        report,
+    )
+}
+
+fn visible_parts(
+    a: Actor,
+    tenant_id: Uuid,
+    kind: &str,
+    parent_user_id: Option<Uuid>,
+    member_user_id: Option<Uuid>,
+    manage: bool,
+    report: bool,
+) -> bool {
     if a.user.is_nil() {
         return false;
     }
     if a.parent {
-        return matches!(
-            c.kind.as_str(),
-            "schedule_request" | "report" | "notification"
-        ) && c.parent_user_id == Some(a.user);
+        return matches!(kind, "schedule_request" | "report" | "notification")
+            && parent_user_id == Some(a.user);
     }
-    if a.tenant.is_nil() || a.tenant != c.tenant_id {
+    if a.tenant.is_nil() || a.tenant != tenant_id {
         return false;
     }
-    match c.kind.as_str() {
-        "staff" => c.member_user_id == Some(a.user) || manage,
+    match kind {
+        "staff" => member_user_id == Some(a.user) || manage,
         "schedule_request" => manage,
         "report" => report,
         _ => false,

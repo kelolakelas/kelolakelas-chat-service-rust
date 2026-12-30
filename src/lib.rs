@@ -7,6 +7,9 @@ mod internal;
 mod limits;
 mod model;
 mod peers;
+mod redis_bus;
+#[cfg(test)]
+mod redis_integration;
 mod serve;
 mod service;
 mod store;
@@ -16,6 +19,7 @@ mod ws;
 pub use http::router;
 pub use limits::{Clock, Limited, Limits, track};
 pub use peers::{Academic, Identity};
+pub use redis_bus::RedisBus;
 pub use serve::serve;
 pub use service::Service;
 

@@ -1,4 +1,4 @@
-use kelolakelas_chat_service_rust::{Academic, Identity, Limits, Service, router, serve};
+use kelolakelas_chat_service_rust::{Academic, Identity, Limits, RedisBus, Service, router, serve};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use std::{env, process::ExitCode, time::Duration};
 use tokio::{
@@ -123,7 +123,8 @@ async fn run() -> Result<(), &'static str> {
     let listener = TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port))
         .await
         .map_err(|_| "listen failed")?;
-    let service = Service::new(db, identity, academic);
+    let redis = RedisBus::from_env()?;
+    let service = Service::new_with_redis(db, identity, academic, redis);
     let app = router(service.clone(), jwt, internal_credential);
     let (stop, done) = oneshot::channel::<()>();
     let server = listening(listener, app, limits, async move {

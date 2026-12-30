@@ -42,6 +42,10 @@ struct App {
 pub fn router(service: Service, secret: String, internal_credential: String) -> Router {
     let credential = (!internal_credential.is_empty())
         .then(|| digest::digest(&digest::SHA256, internal_credential.as_bytes()));
+    let tickets = match service.redis() {
+        Some(bus) => Arc::new(Tickets::with_redis(bus.clone())),
+        None => Arc::new(Tickets::default()),
+    };
     Router::new()
         .route(
             "/health",
@@ -61,22 +65,29 @@ pub fn router(service: Service, secret: String, internal_credential: String) -> 
             service,
             secret: Arc::from(secret.into_bytes()),
             credential,
-            tickets: Arc::default(),
+            tickets,
         })
 }
 
 async fn ready(State(app): State<App>) -> (StatusCode, Json<Value>) {
-    let (code, status) = if app.service.database_ready().await {
+    let db_ok = app.service.database_ready().await;
+    let redis_ok = app.service.redis_ready().await;
+    let all_ok = db_ok && redis_ok.unwrap_or(true);
+    let (code, status) = if all_ok {
         (StatusCode::OK, "healthy")
     } else {
         (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
     };
+    let mut components = json!({"database": if db_ok { "healthy" } else { "unavailable" }});
+    if let Some(ok) = redis_ok {
+        components["redis"] = json!(if ok { "healthy" } else { "unavailable" });
+    }
     (
         code,
         Json(json!({
             "status": status,
             "service": "chat-service",
-            "components": {"database": status}
+            "components": components
         })),
     )
 }
@@ -498,7 +509,11 @@ async fn issue_ticket(State(app): State<App>, req: Request) -> Result<Response> 
     let (ticket, expires_at) = app
         .tickets
         .issue(actor, exp, OffsetDateTime::now_utc())
-        .ok_or(Error::Internal)?;
+        .await
+        .map_err(|err| match err {
+            crate::ticket::TicketError::Random => Error::Internal,
+            crate::ticket::TicketError::Unavailable => Error::Unavailable,
+        })?;
     let expires_at = expires_at.format(&Rfc3339).map_err(|_| Error::Internal)?;
     Ok(envelope(
         200,
@@ -517,9 +532,19 @@ async fn open_socket(State(app): State<App>, req: Request) -> Response {
         .find(|(key, _)| key == "ticket")
         .map(|(_, value)| value)
         .unwrap_or_default();
-    match app.tickets.consume(&ticket, OffsetDateTime::now_utc()) {
-        Some((actor, exp)) => ws::upgrade(app.service, actor, exp, req),
-        None => envelope(401, "Invalid or expired ticket", Value::Null),
+    match app
+        .tickets
+        .consume(&ticket, OffsetDateTime::now_utc())
+        .await
+    {
+        Ok(Some((actor, exp))) => ws::upgrade(app.service, actor, exp, req),
+        Ok(None) => envelope(401, "Invalid or expired ticket", Value::Null),
+        Err(crate::ticket::TicketError::Unavailable) => {
+            envelope(503, "Upstream service unavailable", Value::Null)
+        }
+        Err(crate::ticket::TicketError::Random) => {
+            envelope(500, "Internal server error", Value::Null)
+        }
     }
 }
 
