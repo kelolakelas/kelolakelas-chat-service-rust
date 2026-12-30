@@ -107,6 +107,7 @@ pub(crate) async fn system_message(
     body: &str,
     key: &str,
     deadline: Option<OffsetDateTime>,
+    meta: &crate::push::PushMeta,
 ) -> Result<(Conversation, Message, bool)> {
     let mut tx = db.begin().await?;
     let room = lock_room(&mut tx, &input).await?;
@@ -119,6 +120,11 @@ pub(crate) async fn system_message(
     let message = match inserted {
         Some(message) => {
             advance_last_message(&mut tx, &message).await?;
+            if let Some(intent) =
+                crate::push::PushIntent::for_system_message(&room, &message, body, meta)
+            {
+                crate::push::enqueue(&mut tx, intent).await?;
+            }
             message
         }
         None => {
@@ -168,6 +174,15 @@ where
         .bind(Uuid::new_v4()).bind(room.id).bind(proof.actor_user_id).bind(&proof.actor_kind).bind(&fresh.body).bind(format!("private-event:{}", proof.id)).bind(proof.id).bind(fresh.invoice_expires_at)
         .fetch_optional(&mut *tx).await?.ok_or(Error::PaymentLinkInactive)?;
     advance_last_message(&mut tx, &message).await?;
+    if let Some(intent) = crate::push::PushIntent::for_lifecycle(
+        &room,
+        &message,
+        proof.actor_user_id,
+        &proof.actor_kind,
+        &fresh.body,
+    ) {
+        crate::push::enqueue(&mut tx, intent).await?;
+    }
     tx.commit().await?;
     Ok((room, message, true))
 }
@@ -197,11 +212,12 @@ pub(crate) async fn list(
 
 pub(crate) async fn send(
     db: &PgPool,
-    id: Uuid,
+    room: &Conversation,
     a: Actor,
     body: &str,
     key: &str,
 ) -> Result<Message> {
+    let id = room.id;
     let mut tx = db.begin().await?;
     // Go's unique key is shared across runtimes. A conflicting insert waits
     // for the winning transaction; the following SELECT gets a new snapshot.
@@ -211,6 +227,9 @@ pub(crate) async fn send(
     let message = if let Some(row) = inserted {
         sqlx::query("UPDATE conversations SET last_message_at=GREATEST(COALESCE(last_message_at,$2),$2) WHERE id=$1")
             .bind(id).bind(row.created_at).execute(&mut *tx).await?;
+        for intent in crate::push::PushIntent::for_chat_message(room, &row, a) {
+            crate::push::enqueue(&mut tx, intent).await?;
+        }
         row
     } else {
         sqlx::query_as("SELECT id,conversation_id,sender_user_id,sender_kind,body,client_message_id,created_at FROM messages WHERE conversation_id=$1 AND sender_user_id=$2 AND client_message_id=$3")

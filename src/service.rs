@@ -251,7 +251,7 @@ impl Service {
         if c.kind == "notification" {
             return Err(Error::Forbidden);
         }
-        let message = store::send(&self.db, id, a, body, key).await?;
+        let message = store::send(&self.db, &c, a, body, key).await?;
         // As in Go, resending a client_message_id publishes the stored row again.
         self.hub.message(&c, &message);
         Ok(message)
@@ -274,6 +274,7 @@ impl Service {
         parent: Uuid,
         body: &str,
         key: &str,
+        meta: crate::push::PushMeta,
     ) -> Result<(Message, bool)> {
         let body = body.trim();
         if tenant.is_nil()
@@ -297,6 +298,7 @@ impl Service {
             body,
             key,
             None,
+            &meta,
         )
         .await
         .map(|stored| self.published(stored))
@@ -341,6 +343,7 @@ impl Service {
                 input.request_id, input.transaction_id
             ),
             Some(input.invoice_expires_at),
+            &crate::push::PushMeta::payment_link(),
         )
         .await
         .map(|stored| self.published(stored))
