@@ -20,7 +20,11 @@ struct Claims {
 }
 
 /// The actor and the token expiry in whole Unix seconds, when it has one.
-pub(crate) fn authenticate(headers: &HeaderMap, secret: &[u8]) -> Result<(Actor, Option<f64>)> {
+pub(crate) fn authenticate_any(
+    headers: &HeaderMap,
+    secret: &[u8],
+    previous_secret: Option<&[u8]>,
+) -> Result<(Actor, Option<f64>)> {
     let (scheme, token) = headers
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -29,7 +33,13 @@ pub(crate) fn authenticate(headers: &HeaderMap, secret: &[u8]) -> Result<(Actor,
     if !scheme.eq_ignore_ascii_case("Bearer") {
         return Err(Error::Unauthorized);
     }
-    parse(token, secret).ok_or(Error::Unauthorized)
+    parse(token, secret)
+        .or_else(|| {
+            previous_secret
+                .filter(|prev| !prev.is_empty() && *prev != secret)
+                .and_then(|prev| parse(token, prev))
+        })
+        .ok_or(Error::Unauthorized)
 }
 
 fn parse(token: &str, secret: &[u8]) -> Option<(Actor, Option<f64>)> {
@@ -112,6 +122,10 @@ mod tests {
             Some(4_000_000_000.0)
         );
         assert!(parse(&token, b"wrong").is_none());
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
+        assert!(authenticate_any(&headers, b"rotated", Some(b"test-secret")).is_ok());
+        assert!(authenticate_any(&headers, b"rotated", Some(b"other")).is_err());
         for c in [
             json!({"user_id":user}),
             json!({"user_id":user,"is_parent":true,"exp":1}),

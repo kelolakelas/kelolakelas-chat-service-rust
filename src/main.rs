@@ -1,5 +1,6 @@
 use kelolakelas_chat_service_rust::{
-    Academic, Identity, Limits, PushConfig, PushWorker, RedisBus, Service, router, serve,
+    Academic, Identity, Limits, PushConfig, PushWorker, RedisBus, Service, router_with_previous,
+    serve,
 };
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use std::{env, process::ExitCode, time::Duration};
@@ -80,10 +81,18 @@ async fn run() -> Result<(), &'static str> {
     if jwt.is_empty() {
         return Err("JWT_SECRET is required");
     }
+    let jwt_previous = {
+        let prev = value("JWT_SECRET_PREVIOUS", "");
+        (!prev.trim().is_empty()).then(|| prev.trim().to_owned())
+    };
     let internal_credential = value("INTERNAL_SERVICE_CREDENTIAL", "").trim().to_owned();
     if internal_credential.is_empty() {
         return Err("INTERNAL_SERVICE_CREDENTIAL is required");
     }
+    let internal_credential_previous = {
+        let prev = value("INTERNAL_SERVICE_CREDENTIAL_PREVIOUS", "");
+        (!prev.trim().is_empty()).then(|| prev.trim().to_owned())
+    };
     let db_connections = parse_max_connections(
         env::var("DB_MAX_CONNECTIONS").ok().as_deref(),
         DB_CONNECTIONS,
@@ -130,7 +139,13 @@ async fn run() -> Result<(), &'static str> {
     let (push_stop, push_stop_rx) = tokio::sync::watch::channel(false);
     let push_task = PushWorker::build(db.clone(), &push_cfg)?.map(|w| w.spawn(push_stop_rx));
     let service = Service::new_with_redis(db, identity, academic, redis);
-    let app = router(service.clone(), jwt, internal_credential);
+    let app = router_with_previous(
+        service.clone(),
+        jwt,
+        jwt_previous,
+        internal_credential,
+        internal_credential_previous,
+    );
     let (stop, done) = oneshot::channel::<()>();
     let server = listening(listener, app, limits, async move {
         let _ = done.await;
