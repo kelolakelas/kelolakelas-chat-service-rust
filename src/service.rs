@@ -2,6 +2,7 @@ use crate::{
     Academic, Error, Identity, Result,
     hub::{Hub, Viewer},
     model::{Actor, Conversation, Message, NewConversation, visible},
+    redis_bus::RedisBus,
     store,
 };
 use serde_json::json;
@@ -15,15 +16,41 @@ pub struct Service {
     identity: Identity,
     academic: Academic,
     hub: Arc<Hub>,
+    redis: Option<Arc<RedisBus>>,
 }
 
 impl Service {
     pub fn new(db: PgPool, identity: Identity, academic: Academic) -> Self {
+        Self::new_with_redis(db, identity, academic, None)
+    }
+
+    pub fn new_with_redis(
+        db: PgPool,
+        identity: Identity,
+        academic: Academic,
+        redis: Option<Arc<RedisBus>>,
+    ) -> Self {
+        let hub = match &redis {
+            Some(bus) => Hub::with_redis(bus.clone()),
+            None => Hub::new(),
+        };
         Self {
             db,
             identity,
             academic,
-            hub: Hub::new(),
+            hub,
+            redis,
+        }
+    }
+
+    pub(crate) fn redis(&self) -> Option<&Arc<RedisBus>> {
+        self.redis.as_ref()
+    }
+
+    pub(crate) async fn redis_ready(&self) -> Option<bool> {
+        match &self.redis {
+            Some(bus) => Some(bus.ready().await),
+            None => None,
         }
     }
 
