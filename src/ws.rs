@@ -19,7 +19,7 @@ use base64::{
 };
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 use time::OffsetDateTime;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, WriteHalf},
@@ -30,6 +30,7 @@ use uuid::Uuid;
 
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 const PONG_WAIT: Duration = Duration::from_secs(60);
+const ACCESS_RECHECK_TTL: Duration = Duration::from_secs(5);
 const LIFETIME: Duration = Duration::from_secs(30 * 60);
 const WRITE_WAIT: Duration = Duration::from_secs(10);
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
@@ -271,6 +272,7 @@ async fn relay<W, F>(
     let mut ping = interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
     ping.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let end = sleep(lifetime);
+    let mut verified: HashMap<Uuid, Instant> = HashMap::new();
     tokio::pin!(end);
     loop {
         let sent = tokio::select! {
@@ -278,9 +280,17 @@ async fn relay<W, F>(
                 let Some(event) = event else {
                     return close(sink, NORMAL, "shutdown").await;
                 };
-                // The event may have waited in the queue while access changed.
-                if !allowed(event.room).await {
-                    return close(sink, POLICY, "access requires revalidation").await;
+                // Cache positive room checks briefly so bursts do not serialize
+                // DB/gRPC rechecks per frame. Negative checks close immediately.
+                let now = Instant::now();
+                let fresh = verified
+                    .get(&event.room)
+                    .is_some_and(|at| now.duration_since(*at) < ACCESS_RECHECK_TTL);
+                if !fresh {
+                    if !allowed(event.room).await {
+                        return close(sink, POLICY, "access requires revalidation").await;
+                    }
+                    verified.insert(event.room, Instant::now());
                 }
                 send(sink, TEXT, event.payload.as_bytes(), WRITE_WAIT).await
             }
@@ -560,14 +570,27 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn access_revoked_before_a_queued_frame_stops_it() {
+    #[tokio::test(start_paused = true)]
+    async fn access_revoked_after_cache_ttl_stops_queued_frame() {
         let mut f = start(1 << 16, LIFETIME);
         f.publish("before");
         assert!(f.text().await.contains("before"));
-        f.publish("queued-1");
-        f.publish("queued-2");
+        // Within ACCESS_RECHECK_TTL, cached positive verification skips recheck.
         f.allowed.store(false, Ordering::SeqCst);
+        f.publish("within-ttl");
+        assert!(f.text().await.contains("within-ttl"));
+        // Once the TTL elapses, the next frame triggers revalidation and closes.
+        tokio::time::advance(ACCESS_RECHECK_TTL).await;
+        f.publish("after-ttl");
+        f.ends_with(closed(POLICY, "access requires revalidation"))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn access_revoked_before_first_frame_stops_it() {
+        let f = start(1 << 16, LIFETIME);
+        f.allowed.store(false, Ordering::SeqCst);
+        f.publish("blocked");
         f.ends_with(closed(POLICY, "access requires revalidation"))
             .await;
     }

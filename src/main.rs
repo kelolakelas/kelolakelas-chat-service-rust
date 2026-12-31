@@ -61,8 +61,8 @@ fn parse_max_connections(raw: Option<&str>, default: u32) -> Result<u32, &'stati
     }
 }
 /// Every connection is opened before the listener and kept open. A WebSocket
-/// rechecks access in the database before each frame, so a recheck that has to
-/// open a connection can outlast the 16-event buffer and evict a healthy reader.
+/// caches positive room access checks for a short TTL (5s) and rechecks in the
+/// database otherwise, so a slow acquire can stall relay and evict a reader.
 fn pool_options_with(connections: u32) -> PgPoolOptions {
     PgPoolOptions::new()
         .max_connections(connections)
