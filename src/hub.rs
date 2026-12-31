@@ -7,7 +7,10 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use time::OffsetDateTime;
 use tokio::sync::{
@@ -18,6 +21,8 @@ use uuid::Uuid;
 
 const MAX_CONNECTIONS_PER_USER: usize = 5;
 const SEND_BUFFER: usize = 16;
+const PUBLISH_BUFFER: usize = 1024;
+const DROP_LOG_INTERVAL: u64 = 100;
 
 /// A subscriber with the rights it held when it connected. They are a ceiling:
 /// later grants do not widen them, and access is rechecked for every frame.
@@ -70,6 +75,8 @@ pub(crate) struct Hub {
     state: Mutex<State>,
     sockets: watch::Sender<usize>,
     bus: Option<Arc<RedisBus>>,
+    publisher: Option<Sender<String>>,
+    dropped_publishes: AtomicU64,
     shutdown: watch::Sender<bool>,
 }
 
@@ -104,17 +111,36 @@ impl Hub {
             state: Mutex::default(),
             sockets: watch::Sender::new(0),
             bus: None,
+            publisher: None,
+            dropped_publishes: AtomicU64::new(0),
             shutdown,
         })
     }
 
     pub fn with_redis(bus: Arc<RedisBus>) -> Arc<Self> {
         let (shutdown, shutdown_rx) = watch::channel(false);
+        let (publish_tx, mut publish_rx) = mpsc::channel::<String>(PUBLISH_BUFFER);
         let hub = Arc::new(Self {
             state: Mutex::default(),
             sockets: watch::Sender::new(0),
             bus: Some(bus.clone()),
+            publisher: Some(publish_tx),
+            dropped_publishes: AtomicU64::new(0),
             shutdown,
+        });
+        let publish_bus = bus.clone();
+        let mut publish_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = publish_shutdown.changed() => break,
+                    wire = publish_rx.recv() => {
+                        let Some(wire) = wire else { break };
+                        let _ = publish_bus.publish(&wire).await;
+                    }
+                }
+            }
         });
         let weak = Arc::downgrade(&hub);
         let local_node = bus.node_id();
@@ -189,18 +215,19 @@ impl Hub {
         };
         let routing = RoomRouting::from(room);
         self.deliver_local(&routing, Arc::from(text.as_str()));
-        if let Some(bus) = self.bus.clone() {
+        if let (Some(bus), Some(publisher)) = (&self.bus, &self.publisher) {
             let envelope = BusEnvelope {
                 origin: bus.node_id(),
                 room: routing,
                 payload: text,
             };
             if let Ok(wire) = serde_json::to_string(&envelope)
-                && let Ok(handle) = tokio::runtime::Handle::try_current()
+                && publisher.try_send(wire).is_err()
             {
-                handle.spawn(async move {
-                    let _ = bus.publish(&wire).await;
-                });
+                let dropped = self.dropped_publishes.fetch_add(1, Ordering::Relaxed) + 1;
+                if dropped == 1 || dropped.is_multiple_of(DROP_LOG_INTERVAL) {
+                    eprintln!("chat-server: dropped {dropped} Redis pub/sub publish event(s)");
+                }
             }
         }
     }

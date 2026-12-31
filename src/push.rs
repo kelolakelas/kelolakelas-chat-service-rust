@@ -453,6 +453,7 @@ pub(crate) struct OutboxRow {
     pub body: String,
     pub data: Value,
     pub attempt_count: i32,
+    pub claimed_at: time::OffsetDateTime,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -795,7 +796,7 @@ impl PushWorker {
             "WITH due AS (
                 SELECT id FROM push_notification_outbox
                 WHERE (status='pending' AND next_attempt_at<=now())
-                   OR (status='processing' AND claimed_at<=now()-interval '60 seconds')
+                   OR (status='processing' AND claimed_at<=now()-interval '120 seconds')
                 ORDER BY next_attempt_at, created_at, id
                 LIMIT $1
                 FOR UPDATE SKIP LOCKED
@@ -808,7 +809,7 @@ impl PushWorker {
              FROM due
              WHERE o.id=due.id
              RETURNING o.id, o.target_user_id, o.target_tenant_id, o.target_permission,
-                       o.exclude_user_id, o.title, o.body, o.data, o.attempt_count",
+                       o.exclude_user_id, o.title, o.body, o.data, o.attempt_count, o.claimed_at",
         )
         .bind(BATCH_SIZE)
         .fetch_all(&self.db)
@@ -825,76 +826,86 @@ impl PushWorker {
                 body: r.get("body"),
                 data: r.get("data"),
                 attempt_count: r.get("attempt_count"),
+                claimed_at: r.get("claimed_at"),
             })
             .collect())
     }
 
     pub(crate) async fn run_once(&self) -> u64 {
+        use futures_util::StreamExt;
+        const DISPATCH_CONCURRENCY: usize = 8;
+
         let Ok(batch) = self.claim_batch().await else {
             return 0;
         };
-        let mut processed = 0;
-        for row in batch {
-            let outcome = dispatch_single(
-                &self.http,
-                &self.identity_url,
-                &self.credential,
-                &self.provider,
-                &row,
-            )
-            .await;
-            match outcome {
-                DispatchOutcome::Sent => {
-                    let _ = sqlx::query(
-                        "UPDATE push_notification_outbox
-                         SET status='sent', sent_at=now(), claimed_at=NULL, last_error=NULL, updated_at=now()
-                         WHERE id=$1",
-                    )
-                    .bind(row.id)
-                    .execute(&self.db)
-                    .await;
-                }
-                DispatchOutcome::Skipped => {
-                    let _ = sqlx::query(
-                        "UPDATE push_notification_outbox
-                         SET status='skipped', sent_at=now(), claimed_at=NULL, last_error=NULL, updated_at=now()
-                         WHERE id=$1",
-                    )
-                    .bind(row.id)
-                    .execute(&self.db)
-                    .await;
-                }
-                DispatchOutcome::Retry(err) => {
-                    if row.attempt_count >= self.max_attempts {
+        let results: Vec<()> = futures_util::stream::iter(batch)
+            .map(|row| async move {
+                let outcome = dispatch_single(
+                    &self.http,
+                    &self.identity_url,
+                    &self.credential,
+                    &self.provider,
+                    &row,
+                )
+                .await;
+                match outcome {
+                    DispatchOutcome::Sent => {
                         let _ = sqlx::query(
                             "UPDATE push_notification_outbox
-                             SET status='failed', claimed_at=NULL, last_error=$2, updated_at=now()
-                             WHERE id=$1",
+                             SET status='sent', sent_at=now(), claimed_at=NULL, last_error=NULL, updated_at=now()
+                             WHERE id=$1 AND status='processing' AND claimed_at=$2",
                         )
                         .bind(row.id)
-                        .bind(err)
-                        .execute(&self.db)
-                        .await;
-                    } else {
-                        let delay = backoff_seconds(row.attempt_count) as i64;
-                        let _ = sqlx::query(
-                            "UPDATE push_notification_outbox
-                             SET status='pending', claimed_at=NULL, last_error=$2,
-                                 next_attempt_at=now()+make_interval(secs=>$3::double precision),
-                                 updated_at=now()
-                             WHERE id=$1",
-                        )
-                        .bind(row.id)
-                        .bind(err)
-                        .bind(delay)
+                        .bind(row.claimed_at)
                         .execute(&self.db)
                         .await;
                     }
+                    DispatchOutcome::Skipped => {
+                        let _ = sqlx::query(
+                            "UPDATE push_notification_outbox
+                             SET status='skipped', sent_at=now(), claimed_at=NULL, last_error=NULL, updated_at=now()
+                             WHERE id=$1 AND status='processing' AND claimed_at=$2",
+                        )
+                        .bind(row.id)
+                        .bind(row.claimed_at)
+                        .execute(&self.db)
+                        .await;
+                    }
+                    DispatchOutcome::Retry(err) => {
+                        if row.attempt_count >= self.max_attempts {
+                            let _ = sqlx::query(
+                                "UPDATE push_notification_outbox
+                                 SET status='failed', claimed_at=NULL, last_error=$2, updated_at=now()
+                                 WHERE id=$1 AND status='processing' AND claimed_at=$3",
+                            )
+                            .bind(row.id)
+                            .bind(err)
+                            .bind(row.claimed_at)
+                            .execute(&self.db)
+                            .await;
+                        } else {
+                            let delay = backoff_seconds(row.attempt_count) as i64;
+                            let _ = sqlx::query(
+                                "UPDATE push_notification_outbox
+                                 SET status='pending', claimed_at=NULL, last_error=$2,
+                                     next_attempt_at=now()+make_interval(secs=>$3::double precision),
+                                     updated_at=now()
+                                 WHERE id=$1 AND status='processing' AND claimed_at=$4",
+                            )
+                            .bind(row.id)
+                            .bind(err)
+                            .bind(delay)
+                            .bind(row.claimed_at)
+                            .execute(&self.db)
+                            .await;
+                        }
+                    }
                 }
-            }
-            processed += 1;
-        }
-        processed
+            })
+            .buffer_unordered(DISPATCH_CONCURRENCY)
+            .collect()
+            .await;
+        results.len() as u64
     }
 }
 
@@ -1099,6 +1110,7 @@ mod tests {
             body: "Halo".into(),
             data: json!({"kind": "chat_message"}),
             attempt_count: 1,
+            claimed_at: time::OffsetDateTime::UNIX_EPOCH,
         };
 
         // Empty tokens -> Skipped without calling FCM.

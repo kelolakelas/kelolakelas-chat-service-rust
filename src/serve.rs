@@ -28,8 +28,19 @@ pub async fn serve(
     let mut connections = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
+            _ = connections.join_next(), if !connections.is_empty() => {}
             accepted = listener.accept() => {
-                let Ok((socket, _)) = accepted else { continue };
+                let (socket, _) = match accepted {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        eprintln!("chat-server: accept error: {error}");
+                        tokio::select! {
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+                            _ = stop_rx.changed() => break,
+                        }
+                        continue;
+                    }
+                };
                 let _ = socket.set_nodelay(true);
                 let app = app.clone();
                 connections.spawn(connection(socket, app, limits, stop_rx.clone()));

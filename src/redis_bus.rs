@@ -9,21 +9,19 @@ use redis::{
 use std::{
     env,
     sync::{
-        Arc,
+        Arc, Mutex as StdMutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
-use tokio::{
-    sync::{Mutex, watch},
-    task::JoinHandle,
-};
+use tokio::{sync::watch, task::JoinHandle};
 use url::Url;
 use uuid::Uuid;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(3);
 const PING_TIMEOUT: Duration = Duration::from_secs(1);
+const RECONNECT_BACKOFF: Duration = Duration::from_secs(1);
 const INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
 const DEFAULT_CHANNEL: &str = "kelolakelas:chat:events";
@@ -161,9 +159,32 @@ pub fn parse_redis(
     }))
 }
 
+#[derive(Default)]
+struct ConnState {
+    conn: Option<(u64, MultiplexedConnection)>,
+    generation: u64,
+    connecting: bool,
+    retry_at: Option<Instant>,
+}
+
+struct ConnectingGuard<'a> {
+    state: &'a StdMutex<ConnState>,
+    finished: bool,
+}
+
+impl Drop for ConnectingGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.connecting = false;
+        if !self.finished {
+            state.retry_at = Some(Instant::now() + RECONNECT_BACKOFF);
+        }
+    }
+}
+
 pub struct RedisBus {
     client: redis::Client,
-    conn: Mutex<Option<MultiplexedConnection>>,
+    conn: StdMutex<ConnState>,
     channel: Arc<str>,
     ticket_prefix: Arc<str>,
     node_id: Uuid,
@@ -174,7 +195,7 @@ impl RedisBus {
     pub fn from_config(config: RedisConfig) -> Arc<Self> {
         Arc::new(Self {
             client: config.client,
-            conn: Mutex::new(None),
+            conn: StdMutex::new(ConnState::default()),
             channel: Arc::from(config.channel),
             ticket_prefix: Arc::from(config.ticket_prefix),
             node_id: Uuid::new_v4(),
@@ -195,10 +216,11 @@ impl RedisBus {
     }
 
     pub async fn ping(&self) -> bool {
-        let mut conn = match tokio::time::timeout(PING_TIMEOUT, self.connection()).await {
-            Ok(Ok(conn)) => conn,
-            _ => return false,
-        };
+        let (generation, mut conn) =
+            match tokio::time::timeout(PING_TIMEOUT, self.connection()).await {
+                Ok(Ok(pair)) => pair,
+                _ => return false,
+            };
         let result = tokio::time::timeout(
             PING_TIMEOUT,
             redis::cmd("PING").query_async::<String>(&mut conn),
@@ -207,35 +229,66 @@ impl RedisBus {
         match result {
             Ok(Ok(reply)) => reply.eq_ignore_ascii_case("PONG"),
             Ok(Err(err)) => {
-                self.reset_if_broken(&err).await;
+                self.reset_if_broken(generation, &err);
                 false
             }
             Err(_) => {
-                *self.conn.lock().await = None;
+                self.clear_generation(generation);
                 false
             }
         }
     }
 
-    async fn connection(&self) -> Result<MultiplexedConnection, ()> {
-        let mut slot = self.conn.lock().await;
-        if let Some(conn) = slot.as_ref() {
-            return Ok(conn.clone());
+    async fn connection(&self) -> Result<(u64, MultiplexedConnection), ()> {
+        {
+            let mut state = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((generation, conn)) = &state.conn {
+                return Ok((*generation, conn.clone()));
+            }
+            if state.connecting || state.retry_at.is_some_and(|at| Instant::now() < at) {
+                return Err(());
+            }
+            state.connecting = true;
         }
+        let mut guard = ConnectingGuard {
+            state: &self.conn,
+            finished: false,
+        };
         let cfg = AsyncConnectionConfig::new()
             .set_connection_timeout(Some(CONNECT_TIMEOUT))
             .set_response_timeout(Some(RESPONSE_TIMEOUT));
-        let conn = self
+        let result = self
             .client
             .get_multiplexed_async_connection_with_config(&cfg)
-            .await
-            .map_err(|_| ())?;
-        Ok(slot.insert(conn).clone())
+            .await;
+        guard.finished = true;
+        let mut state = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        state.connecting = false;
+        match result {
+            Ok(conn) => {
+                state.generation = state.generation.wrapping_add(1);
+                let generation = state.generation;
+                state.conn = Some((generation, conn.clone()));
+                state.retry_at = None;
+                Ok((generation, conn))
+            }
+            Err(_) => {
+                state.retry_at = Some(Instant::now() + RECONNECT_BACKOFF);
+                Err(())
+            }
+        }
     }
 
-    async fn reset_if_broken(&self, error: &redis::RedisError) {
+    fn clear_generation(&self, generation: u64) {
+        let mut state = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if state.conn.as_ref().is_some_and(|(g, _)| *g == generation) {
+            state.conn = None;
+        }
+    }
+
+    fn reset_if_broken(&self, generation: u64, error: &redis::RedisError) {
         if error.is_io_error() || error.is_connection_dropped() || error.is_timeout() {
-            *self.conn.lock().await = None;
+            self.clear_generation(generation);
         }
     }
 
@@ -249,7 +302,7 @@ impl RedisBus {
         payload: &str,
         ttl_ms: u64,
     ) -> Result<(), ()> {
-        let mut conn = self.connection().await?;
+        let (generation, mut conn) = self.connection().await?;
         let res = redis::cmd("SET")
             .arg(self.ticket_key(hash_hex))
             .arg(payload)
@@ -258,14 +311,14 @@ impl RedisBus {
             .query_async::<()>(&mut conn)
             .await;
         if let Err(err) = res {
-            self.reset_if_broken(&err).await;
+            self.reset_if_broken(generation, &err);
             return Err(());
         }
         Ok(())
     }
 
     pub(crate) async fn take_ticket(&self, hash_hex: &str) -> Result<Option<String>, ()> {
-        let mut conn = self.connection().await?;
+        let (generation, mut conn) = self.connection().await?;
         let res = redis::cmd("EVAL")
             .arg(CONSUME_TICKET_SCRIPT)
             .arg(1)
@@ -275,21 +328,21 @@ impl RedisBus {
         match res {
             Ok(value) => Ok(value),
             Err(err) => {
-                self.reset_if_broken(&err).await;
+                self.reset_if_broken(generation, &err);
                 Err(())
             }
         }
     }
 
     pub(crate) async fn publish(&self, payload: &str) -> Result<(), ()> {
-        let mut conn = self.connection().await?;
+        let (generation, mut conn) = self.connection().await?;
         let res = redis::cmd("PUBLISH")
             .arg(self.channel.as_ref())
             .arg(payload)
             .query_async::<i64>(&mut conn)
             .await;
         if let Err(err) = res {
-            self.reset_if_broken(&err).await;
+            self.reset_if_broken(generation, &err);
             return Err(());
         }
         Ok(())
